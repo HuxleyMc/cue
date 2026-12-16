@@ -1,12 +1,12 @@
 //! The library window: browse by tag, search, sort, edit, copy, and see usage stats.
 
 use cue_core::{AddOutcome, AppCount, ListQuery, NewPrompt, Prompt, SortBy, Stats, TagCount, UseKind, now_millis};
-use rune::tok::{self, type_};
-use rune::{AppHandle, Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text, text_input};
+use rune::{AppHandle, Color, Cx, El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input};
 
 use crate::capture::{CaptureError, Captured};
 use crate::quick::Quick;
 use crate::shared::{Db, Icons, TraySlot, flash_tray, local_offset_secs, lock};
+use crate::style::{Kind, Look, button, card, empty_state, field, hairline, overline, segment, segmented, tag_chip, ty, vline};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -299,84 +299,59 @@ pub fn on_capture(s: &mut Library, _tx: &mut Tx) {
 
 // ---------------------------------------------------------------- views
 
-struct Palette {
-    t: tok::Theme,
-    accent: Color,
-    dark: bool,
-}
-
-impl Palette {
-    /// Background for text fields and cards.
-    fn surface(&self) -> Color {
-        if self.dark { Color::WHITE.alpha(0.06) } else { Color::BLACK.alpha(0.045) }
-    }
-    /// Background for buttons that aren't selected.
-    fn control(&self) -> Color {
-        if self.dark { Color::WHITE.alpha(0.1) } else { Color::BLACK.alpha(0.07) }
-    }
-}
-
-fn chip(p: &Palette, key: impl Into<String>, label: impl Into<String>, on: bool) -> El {
-    let label = label.into();
-    row()
-        .key(key.into())
-        .role("button")
-        .label(label.clone())
-        .focusable(true)
-        .h(26.0)
-        .px(10.0)
-        .radius(6.0)
-        .center_y()
-        .fill(if on { p.accent.alpha(0.9) } else { p.control() })
-        .child(text(label).font(type_::LABEL).color(if on { Color::WHITE } else { p.t.text }))
-}
-
-fn sidebar_item(p: &Palette, key: String, label: String, count: usize, on: bool) -> El {
-    sidebar_item_with(p, key, label, count, on, None)
-}
-
-fn sidebar_item_with(p: &Palette, key: String, label: String, count: usize, on: bool, lead: Option<El>) -> El {
+fn nav_item(l: &Look, key: String, label: String, count: usize, on: bool, lead: Option<El>) -> El {
     let mut item = row()
         .key(key)
         .role("button")
         .label(label.clone())
-        .h(28.0)
-        .px(10.0)
-        .gap(6.0)
-        .radius(6.0)
+        .h(30.0)
+        .px(8.0)
+        .gap(8.0)
+        .radius(7.0)
         .center_y()
-        .fill(if on { p.accent.alpha(0.9) } else { Color::TRANSPARENT });
+        .fill(if on { l.muted } else { Color::TRANSPARENT });
+    if !on {
+        item = item.hover_fill(l.hover);
+    }
     if let Some(lead) = lead {
         item = item.child(lead);
     }
-    item.child(text(label).font(type_::BODY).color(if on { Color::WHITE } else { p.t.text }).max_lines(1))
-        .child(spacer())
-        .child(text(count.to_string()).font(type_::LABEL).color(if on { Color::WHITE.alpha(0.8) } else { p.t.text_secondary }))
+    item.child(text(label).font(if on { ty::STRONG } else { ty::BODY }).color(if on { l.text } else { l.text_muted }).max_lines(1).grow(1.0).min_w(0.0))
+        .child(text(count.to_string()).font(ty::SMALL).color(l.text_faint))
 }
 
-fn sidebar(s: &Library, p: &Palette) -> El {
-    let mut col_ = col().key("sidebar").w(200.0).h_full().padding(10.0).gap(2.0);
-    col_ = col_.child(
-        row()
-            .gap(6.0)
-            .pb(10.0)
-            .child(chip(p, "tab-prompts", "Prompts", s.tab == Tab::Prompts).on_press(|s: &mut Library| s.tab = Tab::Prompts))
-            .child(chip(p, "tab-stats", "Stats", s.tab == Tab::Stats).on_press(|s: &mut Library| {
-                s.tab = Tab::Stats;
-                s.reload();
-            })),
+/// A tag's leading mark in the sidebar: a small hash in a rounded square.
+fn hash_mark(l: &Look) -> El {
+    row().size(18.0, 18.0).radius(5.0).center().fill(l.muted).child(text("#").font(ty::SMALL).color(l.text_muted))
+}
+
+fn sidebar(s: &Library, l: &Look) -> El {
+    let mut c = col().key("sidebar").w(216.0).h_full().px(12.0).pt(14.0).pb(12.0).gap(1.0);
+    c = c.child(
+        segmented(
+            l,
+            [
+                segment(l, "tab-prompts", "Prompts", s.tab == Tab::Prompts).on_press(|s: &mut Library| s.tab = Tab::Prompts),
+                segment(l, "tab-stats", "Stats", s.tab == Tab::Stats).on_press(|s: &mut Library| {
+                    s.tab = Tab::Stats;
+                    s.reload();
+                }),
+            ],
+        )
+        .mb(14.0),
     );
-    col_ = col_.child(
-        sidebar_item(p, "tag-all".into(), "All prompts".into(), s.total, s.tag.is_none() && s.app.is_none() && s.tab == Tab::Prompts)
+    let all_mark = row().size(18.0, 18.0).radius(5.0).center().fill(l.accent).child(text("✦").font(ty::SMALL).color(l.on_accent));
+    c = c.child(
+        nav_item(l, "tag-all".into(), "All prompts".into(), s.total, s.tag.is_none() && s.app.is_none() && s.tab == Tab::Prompts, Some(all_mark))
             .on_press(|s: &mut Library| s.show_all()),
     );
     if !s.tags.is_empty() {
-        col_ = col_.child(text("Tags").font(type_::LABEL).color(p.t.text_secondary).pt(12.0).pb(4.0).px(10.0));
+        c = c.child(overline(l, "Tags").pt(18.0).pb(6.0).px(8.0));
     }
     for tc in &s.tags {
         let tag = tc.tag.clone();
         let on = s.tab == Tab::Prompts && s.tag.as_deref() == Some(tag.as_str());
-        col_ = col_.child(sidebar_item(p, format!("tag-{tag}"), format!("#{tag}"), tc.count as usize, on).on_press(move |s: &mut Library| {
+        c = c.child(nav_item(l, format!("tag-{tag}"), tag.clone(), tc.count as usize, on, Some(hash_mark(l))).on_press(move |s: &mut Library| {
             s.tab = Tab::Prompts;
             s.tag = Some(tag.clone());
             s.app = None;
@@ -385,255 +360,317 @@ fn sidebar(s: &Library, p: &Palette) -> El {
         }));
     }
     if !s.apps.is_empty() {
-        col_ = col_.child(text("Saved from").font(type_::LABEL).color(p.t.text_secondary).pt(12.0).pb(4.0).px(10.0));
+        c = c.child(overline(l, "Saved from").pt(18.0).pb(6.0).px(8.0));
     }
     for ac in &s.apps {
         let name = ac.name.clone();
         let on = s.tab == Tab::Prompts && s.app.as_deref() == Some(name.as_str());
-        let badge = s.icons.badge(Some(&ac.name), ac.bundle.as_deref(), 18.0, p.dark);
-        col_ = col_.child(
-            sidebar_item_with(p, format!("app-{name}"), name.clone(), ac.count as usize, on, Some(badge)).on_press(move |s: &mut Library| {
-                s.tab = Tab::Prompts;
-                s.app = Some(name.clone());
-                s.tag = None;
-                s.reload();
-                s.select_first();
-            }),
-        );
+        let badge = s.icons.badge(Some(&ac.name), ac.bundle.as_deref(), 18.0, l.dark);
+        c = c.child(nav_item(l, format!("app-{name}"), name.clone(), ac.count as usize, on, Some(badge)).on_press(move |s: &mut Library| {
+            s.tab = Tab::Prompts;
+            s.app = Some(name.clone());
+            s.tag = None;
+            s.reload();
+            s.select_first();
+        }));
     }
-    col_.scroll(ScrollSpec::default()).fill(if p.dark { Color::BLACK.alpha(0.15) } else { Color::BLACK.alpha(0.03) })
+    c.scroll(ScrollSpec::default()).fill(l.sidebar)
 }
 
-fn list_row(p: &Palette, icons: &Icons, prompt: &Prompt, on: bool) -> El {
+fn list_row(l: &Look, icons: &Icons, prompt: &Prompt, on: bool) -> El {
     let id = prompt.id;
-    let fg = if on { Color::WHITE } else { p.t.text };
-    let fg2 = if on { Color::WHITE.alpha(0.8) } else { p.t.text_secondary };
-    let mut meta = Vec::new();
-    if prompt.pinned {
-        meta.push("Pinned".to_string());
-    }
-    meta.extend(prompt.tags.iter().map(|t| format!("#{t}")));
-    meta.push(prompt.uses_label());
     let snippet = prompt.preview();
-    let mut text_col = col().grow(1.0).min_w(0.0).gap(3.0).child(text(prompt.title.clone()).font(type_::BODY).color(fg).max_lines(1));
-    if !snippet.is_empty() {
-        text_col = text_col.child(text(snippet).font(type_::LABEL).color(fg2).max_lines(2));
+    let mut title_row = row().gap(6.0).center_y().child(text(prompt.title.clone()).font(ty::STRONG).color(l.text).max_lines(1).grow(1.0).min_w(0.0));
+    if prompt.pinned {
+        title_row = title_row.child(text("Pinned").font(ty::SMALL).color(l.accent));
     }
-    text_col = text_col.child(text(meta.join("  ·  ")).font(type_::LABEL).color(fg2.alpha(0.85)).max_lines(1));
+    let mut text_col = col().grow(1.0).min_w(0.0).gap(4.0).child(title_row);
+    if !snippet.is_empty() {
+        text_col = text_col.child(text(snippet).font(ty::MUTED).color(l.text_muted).max_lines(2));
+    }
+    let mut meta = row().gap(4.0).center_y().pt(2.0);
+    for t in prompt.tags.iter().take(3) {
+        meta = meta.child(tag_chip(l, t));
+    }
+    meta = meta.child(spacer()).child(text(uses_short(prompt.use_count)).font(ty::SMALL).color(l.text_faint));
+    text_col = text_col.child(meta);
     let mut item = row()
         .key(format!("prompt-{id}"))
         .role("button")
         .label(prompt.title.clone())
-        .padding(10.0)
-        .gap(10.0)
-        .radius(8.0)
-        .fill(if on { p.accent.alpha(0.9) } else { Color::TRANSPARENT })
+        .px(12.0)
+        .py(11.0)
+        .gap(12.0)
+        .radius(10.0)
+        .fill(if on { l.muted } else { Color::TRANSPARENT })
         .on_press(move |s: &mut Library| s.select(id));
-    if prompt.source_app.is_some() {
-        item = item.child(col().pt(2.0).child(icons.badge(prompt.source_app.as_deref(), prompt.source_bundle.as_deref(), 22.0, p.dark)));
+    if on {
+        item = item.border(1.0, l.border);
+    } else {
+        item = item.hover_fill(l.hover);
     }
-    item.child(text_col)
+    item.child(col().pt(1.0).child(icons.badge(prompt.source_app.as_deref(), prompt.source_bundle.as_deref(), 24.0, l.dark))).child(text_col)
 }
 
-fn list_pane(s: &Library, p: &Palette) -> El {
-    let search = text_input(&s.search, type_::BODY.lh(22.0))
+fn uses_short(n: u32) -> String {
+    match n {
+        0 => "Unused".into(),
+        1 => "1 use".into(),
+        n => format!("{n} uses"),
+    }
+}
+
+fn list_pane(s: &Library, l: &Look) -> El {
+    let search = text_input(&s.search, ty::BODY)
         .key("search")
         .label("Search prompts")
         .single_line()
         .grow(1.0)
-        .color(p.t.text)
-        .placeholder("Search", p.t.text_secondary)
+        .color(l.text)
+        .placeholder("Search prompts", l.text_faint)
         .on_edit(|s: &mut Library| &mut s.search)
         .on_input_change(|s: &mut Library, _| {
             s.reload();
             s.select_first();
         });
-    let mut sorts = row().gap(4.0);
-    for sort in SortBy::ALL {
-        sorts = sorts.child(chip(p, format!("sort-{sort:?}"), sort.label(), s.sort == sort).on_press(move |s: &mut Library| {
-            s.sort = sort;
-            s.reload();
-        }));
-    }
-    let top = col()
+    let search_box = row()
+        .grow(1.0)
+        .h(32.0)
+        .px(10.0)
         .gap(8.0)
-        .padding(10.0)
+        .radius(8.0)
+        .center_y()
+        .fill(l.input)
+        .border(1.0, l.border)
+        .child(text("⌕").font(TextStyle::new(15.0, 500.0).lh(18.0)).color(l.text_faint))
+        .child(search);
+    let sorts = segmented(
+        l,
+        SortBy::ALL.into_iter().map(|sort| {
+            segment(l, format!("sort-{sort:?}"), sort_label(sort), s.sort == sort).on_press(move |s: &mut Library| {
+                s.sort = sort;
+                s.reload();
+            })
+        }),
+    );
+    let heading = match (&s.tag, &s.app) {
+        (Some(t), _) => format!("#{t}"),
+        (None, Some(a)) => a.clone(),
+        _ => "All prompts".into(),
+    };
+    let top = col()
+        .gap(10.0)
+        .px(14.0)
+        .pt(14.0)
+        .pb(10.0)
         .child(
             row()
                 .gap(8.0)
                 .center_y()
-                .child(row().grow(1.0).h(32.0).px(10.0).radius(8.0).center_y().fill(p.surface()).child(search))
-                .child(chip(p, "new", "New", s.drafting).on_press(|s: &mut Library| s.start_draft())),
+                .child(text(heading).font(TextStyle::new(15.0, 650.0).lh(20.0)).color(l.text).max_lines(1).grow(1.0).min_w(0.0))
+                .child(text(format!("{}", s.prompts.len())).font(ty::SMALL).color(l.text_faint))
+                .child(button(l, "new", "New", Kind::Secondary).on_press(|s: &mut Library| s.start_draft())),
         )
+        .child(row().gap(8.0).child(search_box))
         .child(sorts);
-    let mut list = col().key("list").px(6.0).pb(6.0).gap(2.0);
+    let mut list = col().key("list").px(8.0).pb(8.0).gap(2.0);
     if s.prompts.is_empty() {
-        let msg = if s.total == 0 {
-            "No prompts yet.\nSelect text in any app and double-tap Shift to save it here."
+        list = list.child(if s.total == 0 {
+            empty_state(l, "list-empty", "✦", "No prompts yet", "Select text in any app and tap Shift twice to save it here.", Some(&["⇧", "⇧"]))
         } else {
-            "Nothing matches."
-        };
-        list = list.child(text(msg).font(type_::BODY).color(p.t.text_secondary).padding(16.0));
+            empty_state(l, "list-empty", "⌕", "Nothing matches", "Try another word, or clear the search.", None)
+        });
     }
     for prompt in &s.prompts {
-        list = list.child(list_row(p, &s.icons, prompt, s.selected == Some(prompt.id)));
+        list = list.child(list_row(l, &s.icons, prompt, s.selected == Some(prompt.id)));
     }
-    col()
-        .key("list-pane")
-        .w(340.0)
-        .h_full()
-        .child(top)
-        .child(list.scroll(ScrollSpec::default()).shrink().min_h(0.0))
+    col().key("list-pane").w(360.0).h_full().child(top).child(list.scroll(ScrollSpec::default()).shrink().min_h(0.0))
 }
 
-fn field_box(p: &Palette, child: El) -> El {
-    el().w_full().padding(10.0).radius(8.0).fill(p.surface()).child(child)
+fn sort_label(sort: SortBy) -> &'static str {
+    match sort {
+        SortBy::Created => "Newest",
+        SortBy::LastUsed => "Recent",
+        SortBy::MostUsed => "Most used",
+        SortBy::Title => "A–Z",
+    }
 }
 
-fn editor(s: &Library, p: &Palette) -> El {
+fn editor(s: &Library, l: &Look) -> El {
     if s.selected.is_none() && !s.drafting {
-        return col().grow(1.0).h_full().center().child(text("Select a prompt, or press New.").font(type_::BODY).color(p.t.text_secondary));
+        return col()
+            .grow(1.0)
+            .h_full()
+            .center()
+            .child(empty_state(l, "editor-empty", "✎", "Nothing selected", "Pick a prompt on the left, or press New to write one.", None));
     }
-    let title = text_input(&s.title_edit, type_::TITLE.lh(24.0))
+    let title = text_input(&s.title_edit, ty::HEADING)
         .key("edit-title")
         .label("Title")
         .single_line()
         .w_full()
-        .color(p.t.text)
-        .placeholder("Title (optional, defaults to the first line)", p.t.text_secondary)
+        .color(l.text)
+        .placeholder("Untitled prompt", l.text_faint)
         .on_edit(|s: &mut Library| &mut s.title_edit);
-    let body = text_input(&s.body_edit, type_::BODY.lh(21.0))
+    let body = text_input(&s.body_edit, ty::EDITOR)
         .key("edit-body")
         .label("Prompt")
         .w_full()
         .min_h(180.0)
-        .color(p.t.text)
-        .placeholder("Prompt text", p.t.text_secondary)
+        .color(l.text)
+        .placeholder("Write or paste a prompt", l.text_faint)
         .on_edit(|s: &mut Library| &mut s.body_edit);
-    let tags = text_input(&s.tags_edit, type_::BODY.lh(21.0))
+    let tags = text_input(&s.tags_edit, ty::BODY)
         .key("edit-tags")
         .label("Tags")
         .single_line()
         .w_full()
-        .color(p.t.text)
-        .placeholder("#tags separated by spaces", p.t.text_secondary)
+        .color(l.text)
+        .placeholder("#review #rust", l.text_faint)
         .on_edit(|s: &mut Library| &mut s.tags_edit);
 
-    let dirty = s.edits_differ();
-    let mut actions = row().gap(8.0).center_y();
-    if let Some(prompt) = s.selected_prompt() {
-        actions = actions
-            .child(chip(p, "copy", "Copy", true).on_press(|s: &mut Library, tx: &mut Tx| s.copy_selected(tx)))
-            .child(chip(p, "pin", if prompt.pinned { "Unpin" } else { "Pin" }, false).on_press(|s: &mut Library| s.toggle_pin()))
-            .child(chip(p, "delete", "Delete", false).on_press(|s: &mut Library| s.delete_selected()));
-    }
-    actions = actions.child(spacer());
-    if dirty {
-        actions = actions.child(chip(p, "save", if s.drafting { "Save prompt" } else { "Save changes" }, true).on_press(|s: &mut Library| s.save()));
-    }
-
-    let mut info = Vec::new();
+    // Where it came from and how it's used, under the title.
+    let mut meta = row().gap(8.0).center_y();
     if let Some(prompt) = s.selected_prompt() {
         if let Some(app) = &prompt.source_app {
-            info.push(format!("From {app}"));
+            meta = meta
+                .child(s.icons.badge(Some(app), prompt.source_bundle.as_deref(), 16.0, l.dark))
+                .child(text(app.clone()).font(ty::SMALL).color(l.text_muted))
+                .child(text("·").font(ty::SMALL).color(l.text_faint));
         }
-        info.push(prompt.uses_label());
+        let mut info = vec![prompt.uses_label()];
         if let Some(t) = prompt.last_used_at {
             info.push(format!("last {}", ago(now_millis() - t)));
         }
         info.push(format!("saved {}", ago(now_millis() - prompt.created_at)));
+        meta = meta.child(text(info.join(" · ")).font(ty::SMALL).color(l.text_muted).max_lines(1));
+    } else {
+        meta = meta.child(text("New prompt").font(ty::SMALL).color(l.text_muted));
+    }
+
+    let dirty = s.edits_differ();
+    let mut actions = row().gap(6.0).center_y();
+    if let Some(prompt) = s.selected_prompt() {
+        actions = actions
+            .child(button(l, "copy", "Copy", Kind::Primary).on_press(|s: &mut Library, tx: &mut Tx| s.copy_selected(tx)))
+            .child(button(l, "pin", if prompt.pinned { "Unpin" } else { "Pin" }, Kind::Secondary).on_press(|s: &mut Library| s.toggle_pin()));
+    }
+    actions = actions.child(spacer());
+    if dirty {
+        actions = actions.child(button(l, "save", if s.drafting { "Save prompt" } else { "Save changes" }, Kind::Primary).on_press(|s: &mut Library| s.save()));
+    }
+    if s.selected.is_some() {
+        actions = actions.child(button(l, "delete", "Delete", Kind::Danger).on_press(|s: &mut Library| s.delete_selected()));
     }
 
     col()
         .key("editor")
         .grow(1.0)
+        .min_w(0.0)
         .h_full()
-        .padding(16.0)
-        .gap(10.0)
-        .child(field_box(p, title))
-        .child(field_box(p, body).grow(1.0).min_h(0.0))
-        .child(field_box(p, tags))
-        .child(text(info.join("  ·  ")).font(type_::LABEL).color(p.t.text_secondary))
+        .px(24.0)
+        .pt(18.0)
+        .pb(16.0)
+        .gap(12.0)
+        .child(col().gap(6.0).child(title).child(meta))
         .child(actions)
+        .child(hairline(l))
+        .child(field(l, body).grow(1.0).min_h(0.0).items_start())
+        .child(col().gap(6.0).child(overline(l, "Tags")).child(field(l, tags)))
 }
 
-fn stat_card(p: &Palette, key: &str, value: String, label: &str) -> El {
-    col()
+fn stat_card(l: &Look, key: &str, value: String, label: &str) -> El {
+    card(l)
         .key(key.to_string())
         .grow(1.0)
-        .padding(14.0)
-        .gap(4.0)
-        .radius(10.0)
-        .fill(p.surface())
-        .child(text(value).font(type_::TITLE.lh(30.0)).color(p.t.text))
-        .child(text(label.to_string()).font(type_::LABEL).color(p.t.text_secondary))
+        .padding(16.0)
+        .gap(2.0)
+        .child(text(label.to_string()).font(ty::SMALL).color(l.text_muted))
+        .child(text(value).font(ty::FIGURE).color(l.text))
 }
 
-fn stats_pane(s: &Library, p: &Palette) -> El {
+fn stats_pane(s: &Library, l: &Look) -> El {
     let Some(st) = &s.stats else {
-        return col().grow(1.0).center().child(text("No stats yet.").color(p.t.text_secondary));
+        return col().grow(1.0).center().child(empty_state(l, "stats-empty", "▁▃▅", "No stats yet", "Copy or paste a prompt and its uses show up here.", None));
     };
     let cards = row()
-        .gap(10.0)
-        .child(stat_card(p, "stat-prompts", st.prompts.to_string(), "prompts saved"))
-        .child(stat_card(p, "stat-uses", st.total_uses.to_string(), "times used"))
-        .child(stat_card(p, "stat-week", st.uses_last_7_days.to_string(), "uses in the last 7 days"))
-        .child(stat_card(p, "stat-unused", st.never_used.to_string(), "never used"));
+        .gap(12.0)
+        .child(stat_card(l, "stat-prompts", st.prompts.to_string(), "Prompts saved"))
+        .child(stat_card(l, "stat-uses", st.total_uses.to_string(), "Times used"))
+        .child(stat_card(l, "stat-week", st.uses_last_7_days.to_string(), "Uses this week"))
+        .child(stat_card(l, "stat-unused", st.never_used.to_string(), "Never used"));
 
-    // 14-day bar chart.
+    // 14-day bar chart. Today's bar is full strength, earlier days lighter.
     let max = st.daily.iter().map(|d| d.uses).max().unwrap_or(0).max(1) as f32;
-    let mut bars = row().key("daily").h(120.0).gap(6.0);
+    let last = st.daily.len().saturating_sub(1);
+    let mut bars = row().key("daily").h(132.0).gap(8.0);
     for (i, d) in st.daily.iter().enumerate() {
-        let h = (d.uses as f32 / max * 100.0).max(2.0);
+        let h = (d.uses as f32 / max * 118.0).max(3.0);
+        let fill = if d.uses == 0 { l.muted } else if i == last { l.accent } else { l.accent.alpha(0.55) };
         bars = bars.child(
             col()
                 .key(format!("day-{i}"))
                 .grow(1.0)
                 .h_full()
+                .gap(4.0)
                 .label(format!("{} uses", d.uses))
                 .child(spacer())
-                .child(el().w_full().h(h).radius(3.0).fill(if d.uses > 0 { p.accent } else { p.control() })),
+                .child(el().w_full().h(h).radius(4.0).fill(fill)),
         );
     }
-    let chart = col()
-        .gap(6.0)
-        .padding(14.0)
-        .radius(10.0)
-        .fill(p.surface())
-        .child(text("Uses per day, last 14 days").font(type_::LABEL).color(p.t.text_secondary))
+    let chart = card(l)
+        .gap(12.0)
+        .padding(16.0)
+        .child(
+            row()
+                .center_y()
+                .child(text("Uses per day").font(ty::STRONG).color(l.text))
+                .child(spacer())
+                .child(text("Last 14 days").font(ty::SMALL).color(l.text_muted)),
+        )
         .child(bars)
-        .child(row().child(text("2 weeks ago").font(type_::LABEL).color(p.t.text_secondary)).child(spacer()).child(text("today").font(type_::LABEL).color(p.t.text_secondary)));
+        .child(row().child(text("2 weeks ago").font(ty::SMALL).color(l.text_faint)).child(spacer()).child(text("Today").font(ty::SMALL).color(l.text_faint)));
 
-    let mut top = col().gap(4.0).child(text("Most used").font(type_::LABEL).color(p.t.text_secondary).pb(4.0));
+    let mut top = card(l).child(row().px(16.0).h(44.0).center_y().child(text("Most used").font(ty::STRONG).color(l.text)));
     if st.top.is_empty() {
-        top = top.child(text("Copy or paste a prompt and it shows up here.").font(type_::BODY).color(p.t.text_secondary));
+        top = top.child(hairline(l)).child(text("Copy or paste a prompt and it shows up here.").font(ty::MUTED).color(l.text_muted).padding(16.0));
     }
     for (rank, (id, title, uses)) in st.top.iter().enumerate() {
         let id = *id;
-        top = top.child(
+        top = top.child(hairline(l)).child(
             row()
                 .key(format!("top-{id}"))
                 .role("button")
                 .label(title.clone())
-                .h(30.0)
-                .px(10.0)
-                .gap(10.0)
-                .radius(6.0)
+                .h(42.0)
+                .px(16.0)
+                .gap(12.0)
                 .center_y()
-                .fill(p.surface())
+                .hover_fill(l.hover)
                 .on_press(move |s: &mut Library| {
                     s.tab = Tab::Prompts;
                     s.tag = None;
+                    s.app = None;
                     s.reload();
                     s.select(id);
                 })
-                .child(text(format!("{}.", rank + 1)).font(type_::LABEL).color(p.t.text_secondary))
-                .child(text(title.clone()).font(type_::BODY).color(p.t.text).max_lines(1).grow(1.0))
-                .child(text(format!("{uses}×")).font(type_::LABEL).color(p.t.text_secondary)),
+                .child(text(format!("{}", rank + 1)).font(ty::SMALL).color(l.text_faint).w(14.0))
+                .child(text(title.clone()).font(ty::BODY).color(l.text).max_lines(1).grow(1.0).min_w(0.0))
+                .child(row().h(20.0).px(8.0).radius(10.0).center().fill(l.muted).child(text(uses_short(*uses)).font(ty::SMALL).color(l.text_muted))),
         );
     }
 
-    col().key("stats").grow(1.0).h_full().padding(16.0).gap(14.0).child(cards).child(chart).child(top).scroll(ScrollSpec::default())
+    col()
+        .key("stats")
+        .grow(1.0)
+        .h_full()
+        .padding(24.0)
+        .gap(16.0)
+        .child(text("Stats").font(TextStyle::new(15.0, 650.0).lh(20.0)).color(l.text))
+        .child(cards)
+        .child(chart)
+        .child(top.clip_rounded(12.0))
+        .scroll(ScrollSpec::default())
 }
 
 fn ago(ms: i64) -> String {
@@ -648,14 +685,14 @@ fn ago(ms: i64) -> String {
 }
 
 /// Setup steps for Accessibility, shown until Cue notices the switch is on.
-fn permission_banner(s: &Library, p: &Palette) -> El {
+fn permission_banner(s: &Library, l: &Look) -> El {
     let (headline, steps): (&str, &[&str]) = if s.bundled {
         (
             "Let Cue read your selection",
             &[
-                "1. Open Accessibility settings.",
-                "2. Turn on Cue. If it isn't in the list, press + and choose Cue in Applications.",
-                "3. Come back here. Cue notices as soon as it's on, no restart needed.",
+                "Open Accessibility settings and turn on Cue.",
+                "If Cue isn't listed, press + and choose Cue in Applications.",
+                "Come back here. Cue notices as soon as it's on.",
             ],
         )
     } else {
@@ -668,55 +705,76 @@ fn permission_banner(s: &Library, p: &Palette) -> El {
             ],
         )
     };
-    let mut steps_col = col().gap(2.0).grow(1.0).child(text(headline).font(type_::BODY).color(p.t.text));
-    for line in steps {
-        steps_col = steps_col.child(text(*line).font(type_::LABEL).color(p.t.text_secondary));
+    let mut steps_col = col().gap(4.0).grow(1.0).min_w(0.0).child(text(headline).font(ty::STRONG).color(l.text));
+    for (i, line) in steps.iter().enumerate() {
+        steps_col = steps_col.child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(row().size(16.0, 16.0).radius(8.0).center().fill(l.muted).child(text(format!("{}", i + 1)).font(TextStyle::new(10.0, 650.0).lh(12.0)).color(l.text_muted)))
+                .child(text(*line).font(ty::MUTED).color(l.text_muted)),
+        );
     }
     let watching = s.watching.load(Ordering::SeqCst);
+    let mut side = col().gap(6.0).items_end().child(button(l, "permission-open", "Open Accessibility settings", Kind::Primary).on_press(|s: &mut Library| {
+        crate::capture::open_accessibility_settings();
+        s.watch_permission();
+    }));
+    if watching {
+        side = side.child(text("Waiting for access…").font(ty::SMALL).color(l.text_muted));
+    }
     row()
         .key("permission-banner")
-        .w_full()
+        .mx(12.0)
+        .mt(12.0)
         .px(16.0)
-        .py(12.0)
-        .gap(14.0)
+        .py(14.0)
+        .gap(16.0)
+        .radius(12.0)
         .center_y()
-        .fill(Color { r: 0.95, g: 0.65, b: 0.15, a: if p.dark { 0.18 } else { 0.22 } })
+        .fill(l.warn_fill)
+        .border(1.0, l.warn_border)
+        .child(row().size(28.0, 28.0).radius(8.0).center().fill(l.warn_border).child(text("!").font(ty::STRONG).color(l.text)))
         .child(steps_col)
-        .child(
-            col()
-                .gap(6.0)
-                .child(chip(p, "permission-open", "Open Accessibility settings", true).on_press(|s: &mut Library| {
-                    crate::capture::open_accessibility_settings();
-                    s.watch_permission();
-                }))
-                .child(text(if watching { "Waiting for access…" } else { " " }).font(type_::LABEL).color(p.t.text_secondary)),
-        )
+        .child(side)
 }
 
 pub fn view(s: &Library, cx: &mut Cx<Library>) -> El {
-    let dark = cx.system_dark();
-    let p = Palette { t: tok::theme(dark), accent: tok::accent(0, dark), dark };
+    let l = Look::new(cx.system_dark());
     let main = match s.tab {
-        Tab::Prompts => row().grow(1.0).h_full().child(list_pane(s, &p)).child(el().w(1.0).h_full().fill(p.t.separator)).child(editor(s, &p)),
-        Tab::Stats => row().grow(1.0).h_full().child(stats_pane(s, &p)),
+        Tab::Prompts => row().grow(1.0).min_w(0.0).h_full().child(list_pane(s, &l)).child(vline(&l)).child(editor(s, &l)),
+        Tab::Stats => row().grow(1.0).min_w(0.0).h_full().child(stats_pane(s, &l)),
     };
-    let mut root = col().w_full().h_full().fill(p.t.bg);
+    let mut root = col().w_full().h_full().fill(l.bg);
     if s.needs_permission {
-        root = root.child(permission_banner(s, &p));
+        root = root.child(permission_banner(s, &l));
     }
-    root = root.child(row().grow(1.0).min_h(0.0).w_full().child(sidebar(s, &p)).child(el().w(1.0).h_full().fill(p.t.separator)).child(main));
+    root = root.child(row().grow(1.0).min_h(0.0).w_full().child(sidebar(s, &l)).child(vline(&l)).child(main));
     if let Some(n) = &s.notice {
-        root = root.child(
+        root = root.child(hairline(&l)).child(
             row()
                 .key("notice")
                 .w_full()
-                .h(28.0)
+                .h(32.0)
                 .px(16.0)
+                .gap(8.0)
                 .center_y()
-                .fill(p.t.card)
-                .child(text(n.clone()).font(type_::LABEL).color(p.t.text_secondary))
+                .fill(l.sidebar)
+                .child(row().size(16.0, 16.0).radius(8.0).center().fill(l.accent).child(text("✓").font(TextStyle::new(10.0, 700.0).lh(12.0)).color(l.on_accent)))
+                .child(text(n.clone()).font(ty::SMALL).color(l.text_muted))
                 .child(spacer())
-                .child(text("✕").font(type_::LABEL).color(p.t.text_secondary).key("notice-close").on_press(|s: &mut Library| s.notice = None)),
+                .child(
+                    row()
+                        .key("notice-close")
+                        .role("button")
+                        .label("Dismiss")
+                        .size(20.0, 20.0)
+                        .radius(5.0)
+                        .center()
+                        .hover_fill(l.hover)
+                        .on_press(|s: &mut Library| s.notice = None)
+                        .child(text("✕").font(ty::SMALL).color(l.text_faint)),
+                ),
         );
     }
     root

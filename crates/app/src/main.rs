@@ -12,6 +12,7 @@ mod demo;
 mod library;
 mod quick;
 mod shared;
+mod style;
 
 use std::sync::{Arc, Mutex};
 

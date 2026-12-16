@@ -2,14 +2,14 @@
 //! Type to filter, ↑↓ to move, Enter to paste into the app underneath, ⌘Enter to copy only.
 
 use cue_core::{Prompt, UseKind, now_millis, rank};
-use rune::tok::{self, type_};
 use rune::{
-    Align, AppHandle, Color, Cx, DisplayTarget, El, Key, KeyEvent, OverlayPlacement, ScreenEdge, ScrollSpec, TextEdit, Tx,
-    col, el, row, spacer, text, text_input,
+    Align, AppHandle, Color, Cx, DisplayTarget, El, Key, KeyEvent, OverlayPlacement, ScreenEdge, ScrollSpec, SystemMaterial, TextEdit,
+    TextStyle, Tx, col, row, spacer, text, text_input,
 };
 
 use crate::library::Library;
 use crate::shared::{Db, Icons, lock};
+use crate::style::{Look, empty_state, hairline, hint, keycap, tag_chip, ty};
 
 const MAX_RESULTS: usize = 8;
 
@@ -85,16 +85,14 @@ pub fn open(s: &mut Quick, tx: &mut Tx) {
 }
 
 pub fn view(s: &Quick, cx: &mut Cx<Quick>) -> El {
-    let dark = cx.system_dark();
-    let t = tok::theme(dark);
-    let accent = tok::accent(0, dark);
-    let field = text_input(&s.query, type_::BODY.lh(26.0))
+    let l = Look::new(cx.system_dark());
+    let field = text_input(&s.query, ty::QUERY)
         .key("query")
         .label("Find a prompt")
         .single_line()
         .grow(1.0)
-        .color(t.text)
-        .placeholder("Find a prompt", t.text_secondary)
+        .color(l.text)
+        .placeholder("Find a prompt", l.text_faint)
         .on_edit(|s: &mut Quick| &mut s.query)
         .on_input_change(|s: &mut Quick, _| {
             s.picked = 0;
@@ -113,78 +111,99 @@ pub fn view(s: &Quick, cx: &mut Cx<Quick>) -> El {
         });
 
     let header = row()
-        .h(56.0)
-        .px(18.0)
+        .h(60.0)
+        .px(20.0)
         .gap(12.0)
         .center_y()
         .window_drag()
-        .child(text("⌕").font(type_::TITLE.lh(26.0)).color(t.text_secondary))
-        .child(field);
+        .child(text("⌕").font(TextStyle::new(22.0, 500.0).lh(26.0)).color(l.text_faint))
+        .child(field)
+        .child(keycap(&l, "esc"));
 
+    // Translucent over a native blur on macOS, like Spotlight. Elsewhere the tint alone shows.
+    let tint = if l.dark { l.card.alpha(0.82) } else { l.card.alpha(0.86) };
     let mut panel = col()
         .key("panel")
         .w_full()
         .grow(1.0)
-        .radius(14.0)
-        .clip_rounded(14.0)
-        .fill(t.card)
-        .border(1.0, if dark { Color::WHITE.alpha(0.1) } else { Color::BLACK.alpha(0.1) })
+        .radius(16.0)
+        .clip_rounded(16.0)
+        .fill(tint)
+        .system_material(SystemMaterial::Popover)
+        .border(1.0, if l.dark { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.1) })
         .child(header)
-        .child(el().h(1.0).w_full().fill(t.separator));
+        .child(hairline(&l));
 
     if s.results.is_empty() {
-        let msg = if s.all.is_empty() {
-            "No prompts yet. Select text anywhere and double-tap Shift to save it."
+        let state = if s.all.is_empty() {
+            empty_state(&l, "empty", "✦", "No prompts yet", "Select text in any app and tap Shift twice to save it.", Some(&["⇧", "⇧"]))
         } else {
-            "No prompt matches that."
+            empty_state(&l, "empty", "⌕", "No prompt matches that", "Try fewer letters, a tag, or the app you saved it from.", None)
         };
-        panel = panel.child(col().key("empty").grow(1.0).center().padding(20.0).child(text(msg).font(type_::BODY).color(t.text_secondary)));
+        panel = panel.child(col().grow(1.0).center().child(state));
     } else {
-        let mut list = col().key("results").padding(6.0).gap(2.0);
+        let mut list = col().key("results").padding(8.0).gap(2.0);
         for (row_i, &i) in s.results.iter().enumerate() {
             let p = &s.all[i];
             let on = row_i == s.picked;
-            let fg = if on { Color::WHITE } else { t.text };
-            let fg2 = if on { Color::WHITE.alpha(0.8) } else { t.text_secondary };
+            let fg = if on { l.on_accent } else { l.text };
+            let fg2 = if on { l.on_accent.alpha(0.78) } else { l.text_muted };
             let preview = p.preview();
-            let mut meta = p.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ");
-            if p.use_count > 0 {
-                if !meta.is_empty() {
-                    meta.push_str("  ·  ");
-                }
-                meta.push_str(&format!("used {}×", p.use_count));
-            }
-            let mut body = col().grow(1.0).gap(1.0).child(text(p.title.clone()).font(type_::BODY).color(fg).max_lines(1));
+            let mut body = col().grow(1.0).min_w(0.0).gap(2.0).child(text(p.title.clone()).font(ty::STRONG).color(fg).max_lines(1));
             if !preview.is_empty() {
-                body = body.child(text(preview).font(type_::LABEL).color(fg2).max_lines(1));
+                body = body.child(text(preview).font(ty::MUTED).color(fg2).max_lines(1));
             }
-            list = list.child(
+            let trailing = if on {
                 row()
-                    .key(format!("result-{}", p.id))
-                    .role("option")
-                    .label(p.title.clone())
-                    .h(48.0)
-                    .px(12.0)
-                    .gap(10.0)
-                    .radius(8.0)
-                    .center_y()
-                    .fill(if on { accent.alpha(0.9) } else { Color::TRANSPARENT })
-                    .on_press(move |s: &mut Quick, tx: &mut Tx| {
-                        s.picked = row_i;
-                        s.use_picked(false, tx);
-                    })
-                    .child(s.icons.badge(p.source_app.as_deref(), p.source_bundle.as_deref(), 26.0, dark))
-                    .child(body)
-                    .child(text(meta).font(type_::LABEL).color(fg2)),
-            );
+                    .h(20.0)
+                    .px(6.0)
+                    .radius(5.0)
+                    .center()
+                    .fill(Color::WHITE.alpha(0.2))
+                    .child(text(if cfg!(target_os = "macos") { "↩ Paste" } else { "↩ Copy" }).font(ty::SMALL).color(l.on_accent))
+            } else {
+                let mut r = row().gap(4.0).center_y();
+                for t in p.tags.iter().take(2) {
+                    r = r.child(tag_chip(&l, t));
+                }
+                if p.use_count > 0 {
+                    r = r.child(text(format!("{}×", p.use_count)).font(ty::SMALL).color(l.text_faint).pl(4.0));
+                }
+                r
+            };
+            let mut item = row()
+                .key(format!("result-{}", p.id))
+                .role("option")
+                .label(p.title.clone())
+                .h(54.0)
+                .px(12.0)
+                .gap(12.0)
+                .radius(10.0)
+                .center_y()
+                .fill(if on { l.accent } else { Color::TRANSPARENT })
+                .on_press(move |s: &mut Quick, tx: &mut Tx| {
+                    s.picked = row_i;
+                    s.use_picked(false, tx);
+                })
+                .child(s.icons.badge(p.source_app.as_deref(), p.source_bundle.as_deref(), 30.0, l.dark))
+                .child(body)
+                .child(trailing);
+            if !on {
+                item = item.hover_fill(l.hover);
+            }
+            list = list.child(item);
         }
         panel = panel.child(list.scroll(ScrollSpec::default()).shrink().min_h(0.0));
     }
 
-    let hint = if cfg!(target_os = "macos") { "↩ paste   ⌘↩ copy   esc close" } else { "↩ copy   esc close" };
-    panel = panel
-        .child(spacer())
-        .child(row().h(28.0).px(16.0).center_y().child(spacer()).child(text(hint).font(type_::LABEL).color(t.text_secondary.alpha(0.8))));
+    let mut footer = row().h(36.0).px(16.0).gap(16.0).center_y().child(text("Cue").font(ty::SMALL).color(l.text_faint)).child(spacer());
+    footer = footer.child(hint(&l, &["↑", "↓"], "Move"));
+    if cfg!(target_os = "macos") {
+        footer = footer.child(hint(&l, &["↩"], "Paste")).child(hint(&l, &["⌘", "↩"], "Copy"));
+    } else {
+        footer = footer.child(hint(&l, &["↩"], "Copy"));
+    }
+    panel = panel.child(spacer()).child(hairline(&l)).child(footer.fill(if l.dark { Color::BLACK.alpha(0.12) } else { Color::BLACK.alpha(0.025) }));
 
     col().w_full().h_full().child(panel)
 }
