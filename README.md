@@ -11,15 +11,35 @@ Prompts live in SQLite at `~/Library/Application Support/Cue/prompts.db`. Set `C
 
 See [PLAN.md](PLAN.md) for the design, the risks and what's next.
 
-## Run it
+## Install on your Mac
 
 Needs Rust (rustup picks up the pinned 1.99.1 toolchain from `rust-toolchain.toml`) and the Xcode command line tools.
 
 ```sh
-cargo run -p cue
+make install          # or: scripts/bundle-mac.sh --install
 ```
 
-The first time you save, macOS asks to give Cue **Accessibility** access (System Settings › Privacy & Security › Accessibility). Cue needs it to read your selection and to paste. A plain `cargo run` build is unsigned, so macOS may forget that permission after each rebuild; signing the build, or bundling it as an app, keeps it.
+This builds a release copy, wraps it as `Cue.app` (bundle id `io.github.huxleymc.cue`), signs it, copies it to `/Applications` and opens it. Cue lives in the menu bar, with no Dock icon. `make app` builds `target/release/bundle/Cue.app` without installing it.
+
+The first time you save a selection, macOS asks you to allow Cue in System Settings › Privacy & Security › Accessibility. Turn Cue on there. If it isn't listed, press **+** and pick `/Applications/Cue.app`. Cue needs this to read your selection and to paste.
+
+### Keeping the permission after updates
+
+By default the app is signed ad-hoc, and macOS treats each new build as a different app, so after `make install` the Accessibility switch can show as on but not work. When that happens, remove Cue from the list with **−**, add it again, or run:
+
+```sh
+tccutil reset Accessibility io.github.huxleymc.cue
+```
+
+To stop this for good, sign with a certificate that stays the same between builds. A free self-signed one works: in Keychain Access choose Certificate Assistant › Create a Certificate, name it (say `Cue Dev`), set Certificate Type to **Code Signing**, then:
+
+```sh
+CUE_SIGN_IDENTITY="Cue Dev" make install
+```
+
+### Running without the app bundle
+
+`cargo run -p cue` starts a bare binary, not an app. macOS then ties Accessibility to the terminal you launched it from, so Cue won't appear in the list; allow your terminal instead. Use `make install` for normal use.
 
 ## Develop
 
@@ -36,8 +56,9 @@ Debug builds can render any window and scene to a PNG without opening it. Scenes
 
 - `crates/core` (`cue-core`): the prompt model, SQLite store and fuzzy ranking. No UI.
 - `crates/app` (`cue`): the Rune app: library window, quick-find panel, menu-bar icon, global shortcuts.
+- `scripts/bundle-mac.sh`: builds, signs and installs `Cue.app`.
 - `crates/app/src/capture/macos.rs`: reading the selection (Accessibility, then a ⌘C fallback that restores your clipboard) and pasting.
 
 ## Status
 
-Built and tested on Linux: the core tests pass and every screen renders. The Mac-only parts (reading the selection, pasting, the menu-bar icon, global shortcuts and the floating panel) type-check for Apple Silicon but haven't been run on a Mac yet.
+Built and tested on Linux: the core tests pass and every screen renders. The Mac-only parts (reading the selection, pasting, the menu-bar icon, global shortcuts, the floating panel and the app bundle script) type-check or dry-run here and are being tried on a Mac now.
