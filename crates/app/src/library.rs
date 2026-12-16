@@ -739,6 +739,9 @@ fn permission_banner(s: &Library, l: &Look) -> El {
         .child(side)
 }
 
+/// Height of the band the macOS window buttons sit in.
+const TITLEBAR_H: f32 = 28.0;
+
 pub fn view(s: &Library, cx: &mut Cx<Library>) -> El {
     let l = Look::new(cx.system_dark());
     let main = match s.tab {
@@ -746,6 +749,15 @@ pub fn view(s: &Library, cx: &mut Cx<Library>) -> El {
         Tab::Stats => row().grow(1.0).min_w(0.0).h_full().child(stats_pane(s, &l)),
     };
     let mut root = col().w_full().h_full().fill(l.bg);
+    // On macOS the content runs under a see-through title bar, so the window buttons sit over
+    // the top-left corner. Keep a draggable band there so nothing hides under them.
+    if cx.titlebar_inset() > 0.0 {
+        let mut band = row().key("titlebar").w_full().h(TITLEBAR_H).window_drag();
+        if !s.needs_permission {
+            band = band.child(row().w(216.0).h_full().fill(l.sidebar)).child(vline(&l));
+        }
+        root = root.child(band);
+    }
     if s.needs_permission {
         root = root.child(permission_banner(s, &l));
     }
