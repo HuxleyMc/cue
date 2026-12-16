@@ -1,0 +1,512 @@
+//! SQLite storage: one local file, no account, no sync.
+//!
+//! Schema (version 1):
+//! - `prompts`: one row per saved prompt, with `use_count` and `last_used_at` kept up to date
+//!   so lists sort without a join.
+//! - `tags` / `prompt_tags`: many-to-many tags.
+//! - `uses`: one row per copy or paste, for stats over time.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::model::{Millis, NewPrompt, Prompt, SortBy, UseKind, derive_title, normalize_tags};
+
+const SCHEMA_VERSION: i32 = 1;
+
+#[derive(Debug)]
+pub enum StoreError {
+    Sqlite(rusqlite::Error),
+    Io(std::io::Error),
+    /// The body was empty or only whitespace.
+    EmptyPrompt,
+    NotFound(i64),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::Sqlite(e) => write!(f, "database error: {e}"),
+            StoreError::Io(e) => write!(f, "file error: {e}"),
+            StoreError::EmptyPrompt => f.write_str("there's no text to save"),
+            StoreError::NotFound(id) => write!(f, "prompt {id} no longer exists"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        StoreError::Sqlite(e)
+    }
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(e: std::io::Error) -> Self {
+        StoreError::Io(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddOutcome {
+    Added(i64),
+    /// The same text was already saved; nothing new was written.
+    Duplicate(i64),
+}
+
+impl AddOutcome {
+    pub fn id(self) -> i64 {
+        match self {
+            AddOutcome::Added(id) | AddOutcome::Duplicate(id) => id,
+        }
+    }
+}
+
+/// Filters for the library list. Text search here is a plain substring filter; the
+/// quick-find popup uses [`crate::search::rank`] instead.
+#[derive(Clone, Debug, Default)]
+pub struct ListQuery {
+    pub tag: Option<String>,
+    pub text: Option<String>,
+    pub sort: SortBy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagCount {
+    pub tag: String,
+    pub count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DailyUses {
+    /// Days since the Unix epoch in the caller's local time.
+    pub day: i64,
+    pub uses: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stats {
+    pub prompts: u32,
+    pub never_used: u32,
+    pub total_uses: u32,
+    pub uses_last_7_days: u32,
+    /// Most used prompts, highest first: (id, title, use count). Up to five.
+    pub top: Vec<(i64, String, u32)>,
+    /// One entry per day for the last 14 days, oldest first, zero-filled.
+    pub daily: Vec<DailyUses>,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+/// `~/Library/Application Support/Cue/prompts.db` on macOS, the XDG data dir on Linux,
+/// `%APPDATA%\Cue\prompts.db` on Windows.
+pub fn default_db_path() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let base = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else if cfg!(target_os = "windows") {
+        std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or(home)
+    } else {
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"))
+    };
+    base.join("Cue").join("prompts.db")
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        let store = Store { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let version: i32 = self.conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version < 1 {
+            self.conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE prompts (
+                     id           INTEGER PRIMARY KEY,
+                     title        TEXT NOT NULL,
+                     body         TEXT NOT NULL,
+                     source_app   TEXT,
+                     created_at   INTEGER NOT NULL,
+                     updated_at   INTEGER NOT NULL,
+                     last_used_at INTEGER,
+                     use_count    INTEGER NOT NULL DEFAULT 0,
+                     pinned       INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE UNIQUE INDEX prompts_body ON prompts(body);
+                 CREATE TABLE tags (
+                     id   INTEGER PRIMARY KEY,
+                     name TEXT NOT NULL UNIQUE
+                 );
+                 CREATE TABLE prompt_tags (
+                     prompt_id INTEGER NOT NULL REFERENCES prompts(id) ON DELETE CASCADE,
+                     tag_id    INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+                     PRIMARY KEY (prompt_id, tag_id)
+                 );
+                 CREATE TABLE uses (
+                     id        INTEGER PRIMARY KEY,
+                     prompt_id INTEGER NOT NULL REFERENCES prompts(id) ON DELETE CASCADE,
+                     used_at   INTEGER NOT NULL,
+                     kind      TEXT NOT NULL
+                 );
+                 CREATE INDEX uses_time ON uses(used_at);
+                 COMMIT;",
+            )?;
+        }
+        self.conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        Ok(())
+    }
+
+    /// Save new text. Identical text (after trimming) returns the existing prompt instead.
+    pub fn add(&mut self, new: NewPrompt, now: Millis) -> Result<AddOutcome> {
+        let body = new.body.trim().to_owned();
+        if body.is_empty() {
+            return Err(StoreError::EmptyPrompt);
+        }
+        let existing: Option<i64> =
+            self.conn.query_row("SELECT id FROM prompts WHERE body = ?1", [&body], |r| r.get(0)).optional()?;
+        if let Some(id) = existing {
+            return Ok(AddOutcome::Duplicate(id));
+        }
+        let title = new.title.filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_owned()).unwrap_or_else(|| derive_title(&body));
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO prompts (title, body, source_app, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![title, body, new.source_app, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        write_tags(&tx, id, &normalize_tags(&new.tags))?;
+        tx.commit()?;
+        Ok(AddOutcome::Added(id))
+    }
+
+    pub fn get(&self, id: i64) -> Result<Prompt> {
+        let mut p = self
+            .conn
+            .query_row(&format!("{SELECT_PROMPT} WHERE p.id = ?1"), [id], row_to_prompt)
+            .optional()?
+            .ok_or(StoreError::NotFound(id))?;
+        p.tags = self.tags_of(id)?;
+        Ok(p)
+    }
+
+    pub fn update(&mut self, id: i64, title: &str, body: &str, now: Millis) -> Result<()> {
+        let body = body.trim();
+        if body.is_empty() {
+            return Err(StoreError::EmptyPrompt);
+        }
+        let title = if title.trim().is_empty() { derive_title(body) } else { title.trim().to_owned() };
+        let n = self.conn.execute(
+            "UPDATE prompts SET title = ?2, body = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id, title, body, now],
+        )?;
+        if n == 0 { Err(StoreError::NotFound(id)) } else { Ok(()) }
+    }
+
+    pub fn set_tags<S: AsRef<str>>(&mut self, id: i64, tags: &[S]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        if tx.query_row("SELECT 1 FROM prompts WHERE id = ?1", [id], |_| Ok(())).optional()?.is_none() {
+            return Err(StoreError::NotFound(id));
+        }
+        tx.execute("DELETE FROM prompt_tags WHERE prompt_id = ?1", [id])?;
+        write_tags(&tx, id, &normalize_tags(tags))?;
+        tx.execute("DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM prompt_tags)", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_pinned(&mut self, id: i64, pinned: bool) -> Result<()> {
+        let n = self.conn.execute("UPDATE prompts SET pinned = ?2 WHERE id = ?1", params![id, pinned])?;
+        if n == 0 { Err(StoreError::NotFound(id)) } else { Ok(()) }
+    }
+
+    pub fn delete(&mut self, id: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let n = tx.execute("DELETE FROM prompts WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM tags WHERE id NOT IN (SELECT tag_id FROM prompt_tags)", [])?;
+        tx.commit()?;
+        if n == 0 { Err(StoreError::NotFound(id)) } else { Ok(()) }
+    }
+
+    /// Count one copy or paste.
+    pub fn record_use(&mut self, id: i64, kind: UseKind, now: Millis) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE prompts SET use_count = use_count + 1, last_used_at = ?2 WHERE id = ?1",
+            params![id, now],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound(id));
+        }
+        tx.execute("INSERT INTO uses (prompt_id, used_at, kind) VALUES (?1, ?2, ?3)", params![id, now, kind.as_str()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every prompt with its tags, unfiltered, newest first. Used by quick-find.
+    pub fn all(&self) -> Result<Vec<Prompt>> {
+        self.list(&ListQuery::default())
+    }
+
+    pub fn list(&self, q: &ListQuery) -> Result<Vec<Prompt>> {
+        let order = match q.sort {
+            SortBy::Created => "p.pinned DESC, p.created_at DESC, p.id DESC",
+            SortBy::LastUsed => "p.pinned DESC, p.last_used_at IS NULL, p.last_used_at DESC, p.created_at DESC",
+            SortBy::MostUsed => "p.pinned DESC, p.use_count DESC, p.last_used_at DESC, p.created_at DESC",
+            SortBy::Title => "p.pinned DESC, p.title COLLATE NOCASE ASC, p.id ASC",
+        };
+        let tag = q.tag.as_deref().and_then(crate::model::normalize_tag);
+        let text = q.text.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|t| format!("%{}%", escape_like(t)));
+        let sql = format!(
+            "{SELECT_PROMPT}
+             WHERE (?1 IS NULL OR p.id IN (SELECT pt.prompt_id FROM prompt_tags pt JOIN tags t ON t.id = pt.tag_id WHERE t.name = ?1))
+               AND (?2 IS NULL OR p.title LIKE ?2 ESCAPE '\\' OR p.body LIKE ?2 ESCAPE '\\')
+             ORDER BY {order}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut prompts = stmt.query_map(params![tag, text], row_to_prompt)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let all_tags = self.tag_map()?;
+        for p in &mut prompts {
+            if let Some(t) = all_tags.get(&p.id) {
+                p.tags = t.clone();
+            }
+        }
+        Ok(prompts)
+    }
+
+    /// Every tag in use with how many prompts carry it, A to Z.
+    pub fn tags(&self) -> Result<Vec<TagCount>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.name, COUNT(*) FROM tags t JOIN prompt_tags pt ON pt.tag_id = t.id GROUP BY t.id ORDER BY t.name",
+        )?;
+        let rows = stmt.query_map([], |r| Ok(TagCount { tag: r.get(0)?, count: r.get(1)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Library stats. `utc_offset_secs` places day boundaries in the user's local time.
+    pub fn stats(&self, now: Millis, utc_offset_secs: i32) -> Result<Stats> {
+        let (prompts, never_used, total_uses): (u32, u32, u32) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(use_count = 0), 0), COALESCE(SUM(use_count), 0) FROM prompts",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let week_ago = now - 7 * DAY_MS;
+        let uses_last_7_days: u32 = self.conn.query_row("SELECT COUNT(*) FROM uses WHERE used_at >= ?1", [week_ago], |r| r.get(0))?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, use_count FROM prompts WHERE use_count > 0 ORDER BY use_count DESC, last_used_at DESC LIMIT 5",
+        )?;
+        let top = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+
+        let offset = utc_offset_secs as i64 * 1000;
+        let today = (now + offset).div_euclid(DAY_MS);
+        let first = today - 13;
+        let mut daily: Vec<DailyUses> = (first..=today).map(|day| DailyUses { day, uses: 0 }).collect();
+        let mut stmt = self.conn.prepare(
+            "SELECT (used_at + ?1) / 86400000 AS day, COUNT(*) FROM uses WHERE used_at + ?1 >= ?2 GROUP BY day",
+        )?;
+        let rows = stmt.query_map(params![offset, first * DAY_MS], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?)))?;
+        for row in rows {
+            let (day, uses) = row?;
+            if let Some(slot) = daily.iter_mut().find(|d| d.day == day) {
+                slot.uses = uses;
+            }
+        }
+        Ok(Stats { prompts, never_used, total_uses, uses_last_7_days, top, daily })
+    }
+
+    fn tags_of(&self, id: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.name FROM tags t JOIN prompt_tags pt ON pt.tag_id = t.id WHERE pt.prompt_id = ?1 ORDER BY t.name",
+        )?;
+        let rows = stmt.query_map([id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn tag_map(&self) -> Result<std::collections::HashMap<i64, Vec<String>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT pt.prompt_id, t.name FROM prompt_tags pt JOIN tags t ON t.id = pt.tag_id ORDER BY t.name",
+        )?;
+        let mut map: std::collections::HashMap<i64, Vec<String>> = Default::default();
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, tag) = row?;
+            map.entry(id).or_default().push(tag);
+        }
+        Ok(map)
+    }
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+const SELECT_PROMPT: &str =
+    "SELECT p.id, p.title, p.body, p.source_app, p.created_at, p.updated_at, p.last_used_at, p.use_count, p.pinned FROM prompts p";
+
+fn row_to_prompt(r: &rusqlite::Row<'_>) -> rusqlite::Result<Prompt> {
+    Ok(Prompt {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        body: r.get(2)?,
+        tags: Vec::new(),
+        source_app: r.get(3)?,
+        created_at: r.get(4)?,
+        updated_at: r.get(5)?,
+        last_used_at: r.get(6)?,
+        use_count: r.get(7)?,
+        pinned: r.get(8)?,
+    })
+}
+
+fn write_tags(tx: &rusqlite::Transaction<'_>, id: i64, tags: &[String]) -> Result<()> {
+    for tag in tags {
+        tx.execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [tag])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO prompt_tags (prompt_id, tag_id) SELECT ?1, id FROM tags WHERE name = ?2",
+            params![id, tag],
+        )?;
+    }
+    Ok(())
+}
+
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T0: Millis = 1_765_000_000_000;
+
+    fn store() -> Store {
+        Store::open_in_memory().unwrap()
+    }
+
+    fn add(s: &mut Store, body: &str, tags: &[&str], at: Millis) -> i64 {
+        let new = NewPrompt { body: body.into(), tags: tags.iter().map(|t| t.to_string()).collect(), ..Default::default() };
+        s.add(new, at).unwrap().id()
+    }
+
+    #[test]
+    fn add_derives_title_and_trims() {
+        let mut s = store();
+        let id = add(&mut s, "  Review this diff\nbe strict  ", &["Code Review"], T0);
+        let p = s.get(id).unwrap();
+        assert_eq!(p.title, "Review this diff");
+        assert_eq!(p.body, "Review this diff\nbe strict");
+        assert_eq!(p.tags, vec!["code-review"]);
+        assert_eq!(p.use_count, 0);
+    }
+
+    #[test]
+    fn duplicates_and_empty_text_are_refused() {
+        let mut s = store();
+        let id = add(&mut s, "same", &[], T0);
+        assert_eq!(s.add(NewPrompt::from_text(" same \n"), T0).unwrap(), AddOutcome::Duplicate(id));
+        assert!(matches!(s.add(NewPrompt::from_text("  \n "), T0), Err(StoreError::EmptyPrompt)));
+        assert_eq!(s.all().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn list_filters_by_tag_and_text_and_sorts() {
+        let mut s = store();
+        let a = add(&mut s, "Alpha android prompt", &["android"], T0);
+        let b = add(&mut s, "Beta rust prompt", &["rust"], T0 + 1);
+        let c = add(&mut s, "Charlie 100% android", &["android", "rust"], T0 + 2);
+        s.record_use(a, UseKind::Copy, T0 + 10).unwrap();
+        s.record_use(a, UseKind::Paste, T0 + 11).unwrap();
+        s.record_use(b, UseKind::Copy, T0 + 12).unwrap();
+
+        let ids = |q: ListQuery| s.list(&q).unwrap().iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(ListQuery::default()), vec![c, b, a]);
+        assert_eq!(ids(ListQuery { tag: Some("#Android".into()), ..Default::default() }), vec![c, a]);
+        assert_eq!(ids(ListQuery { sort: SortBy::MostUsed, ..Default::default() }), vec![a, b, c]);
+        assert_eq!(ids(ListQuery { sort: SortBy::LastUsed, ..Default::default() }), vec![b, a, c]);
+        assert_eq!(ids(ListQuery { sort: SortBy::Title, ..Default::default() }), vec![a, b, c]);
+        assert_eq!(ids(ListQuery { text: Some("100%".into()), ..Default::default() }), vec![c]);
+        assert_eq!(ids(ListQuery { text: Some("%".into()), ..Default::default() }), vec![c]);
+    }
+
+    #[test]
+    fn pinned_prompts_come_first() {
+        let mut s = store();
+        let a = add(&mut s, "old", &[], T0);
+        let b = add(&mut s, "new", &[], T0 + 1);
+        s.set_pinned(a, true).unwrap();
+        let ids: Vec<_> = s.all().unwrap().iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![a, b]);
+    }
+
+    #[test]
+    fn tags_are_replaced_and_unused_tags_disappear() {
+        let mut s = store();
+        let id = add(&mut s, "x", &["one", "two"], T0);
+        s.set_tags(id, &["two", "Three"]).unwrap();
+        assert_eq!(s.get(id).unwrap().tags, vec!["three", "two"]);
+        let names: Vec<_> = s.tags().unwrap().into_iter().map(|t| t.tag).collect();
+        assert_eq!(names, vec!["three", "two"]);
+        s.delete(id).unwrap();
+        assert!(s.tags().unwrap().is_empty());
+        assert!(matches!(s.get(id), Err(StoreError::NotFound(_))));
+    }
+
+    #[test]
+    fn update_keeps_or_derives_title() {
+        let mut s = store();
+        let id = add(&mut s, "first", &[], T0);
+        s.update(id, "", "Second line one\nmore", T0 + 5).unwrap();
+        let p = s.get(id).unwrap();
+        assert_eq!((p.title.as_str(), p.updated_at), ("Second line one", T0 + 5));
+        s.update(id, " Custom ", "body", T0 + 6).unwrap();
+        assert_eq!(s.get(id).unwrap().title, "Custom");
+    }
+
+    #[test]
+    fn stats_count_uses_by_local_day() {
+        let mut s = store();
+        let a = add(&mut s, "a", &[], T0);
+        let _b = add(&mut s, "b", &[], T0);
+        let now = T0 + 20 * DAY_MS;
+        s.record_use(a, UseKind::Copy, now - 3 * DAY_MS).unwrap();
+        s.record_use(a, UseKind::Copy, now).unwrap();
+        s.record_use(a, UseKind::Paste, now - 30 * DAY_MS).unwrap();
+        let st = s.stats(now, 10 * 3600).unwrap();
+        assert_eq!((st.prompts, st.never_used, st.total_uses, st.uses_last_7_days), (2, 1, 3, 2));
+        assert_eq!(st.top, vec![(a, "a".to_string(), 3)]);
+        assert_eq!(st.daily.len(), 14);
+        assert_eq!(st.daily.last().unwrap().uses, 1);
+        assert_eq!(st.daily.iter().map(|d| d.uses).sum::<u32>(), 2);
+    }
+
+    #[test]
+    fn data_survives_reopening_the_file() {
+        let dir = std::env::temp_dir().join(format!("cue-test-{}", std::process::id()));
+        let path = dir.join("prompts.db");
+        {
+            let mut s = Store::open(&path).unwrap();
+            add(&mut s, "kept", &["t"], T0);
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.all().unwrap()[0].tags, vec!["t"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

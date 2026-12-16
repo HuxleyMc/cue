@@ -1,0 +1,11 @@
+[package]
+name = "cue"
+description = "Save, find and reuse prompts. Double-tap Shift to save a selection."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cue-core = { path = "../core" }
+rune.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

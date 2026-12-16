@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/app"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+# Rune is pre-release: pin a `dev` rev and bump it on purpose.
+rune = { git = "https://github.com/anomalyco/rune", rev = "2fec5e60fed9268a594fad2dac4eadf20538c7a8" }
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[profile.release]
+lto = "thin"
