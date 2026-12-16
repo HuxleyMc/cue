@@ -5,15 +5,18 @@
 //!   so lists sort without a join.
 //! - `tags` / `prompt_tags`: many-to-many tags.
 //! - `uses`: one row per copy or paste, for stats over time.
+//!
+//! Version 2 adds `prompts.source_bundle` and `app_icons`: one small icon per source app,
+//! saved at capture time so the library can show where each prompt came from.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::model::{Millis, NewPrompt, Prompt, SortBy, UseKind, derive_title, normalize_tags};
+use crate::model::{AppIcon, Millis, NewPrompt, Prompt, SortBy, UseKind, derive_title, normalize_tags};
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -71,6 +74,8 @@ impl AddOutcome {
 #[derive(Clone, Debug, Default)]
 pub struct ListQuery {
     pub tag: Option<String>,
+    /// Only prompts saved from this app (by name).
+    pub app: Option<String>,
     pub text: Option<String>,
     pub sort: SortBy,
 }
@@ -78,6 +83,15 @@ pub struct ListQuery {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TagCount {
     pub tag: String,
+    pub count: u32,
+}
+
+/// A source app with how many prompts came from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppCount {
+    pub name: String,
+    /// The most recent bundle id seen for this app, for its icon.
+    pub bundle: Option<String>,
     pub count: u32,
 }
 
@@ -174,6 +188,20 @@ impl Store {
                  COMMIT;",
             )?;
         }
+        if version < 2 {
+            self.conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE prompts ADD COLUMN source_bundle TEXT;
+                 CREATE TABLE app_icons (
+                     bundle_id  TEXT PRIMARY KEY,
+                     width      INTEGER NOT NULL,
+                     height     INTEGER NOT NULL,
+                     rgba       BLOB NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 COMMIT;",
+            )?;
+        }
         self.conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(())
     }
@@ -192,8 +220,8 @@ impl Store {
         let title = new.title.filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_owned()).unwrap_or_else(|| derive_title(&body));
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO prompts (title, body, source_app, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
-            params![title, body, new.source_app, now],
+            "INSERT INTO prompts (title, body, source_app, source_bundle, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![title, body, clean(new.source_app), clean(new.source_bundle), now],
         )?;
         let id = tx.last_insert_rowid();
         write_tags(&tx, id, &normalize_tags(&new.tags))?;
@@ -277,15 +305,17 @@ impl Store {
             SortBy::Title => "p.pinned DESC, p.title COLLATE NOCASE ASC, p.id ASC",
         };
         let tag = q.tag.as_deref().and_then(crate::model::normalize_tag);
+        let app = q.app.as_deref().map(str::trim).filter(|a| !a.is_empty());
         let text = q.text.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|t| format!("%{}%", escape_like(t)));
         let sql = format!(
             "{SELECT_PROMPT}
              WHERE (?1 IS NULL OR p.id IN (SELECT pt.prompt_id FROM prompt_tags pt JOIN tags t ON t.id = pt.tag_id WHERE t.name = ?1))
                AND (?2 IS NULL OR p.title LIKE ?2 ESCAPE '\\' OR p.body LIKE ?2 ESCAPE '\\')
+               AND (?3 IS NULL OR p.source_app = ?3)
              ORDER BY {order}"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let mut prompts = stmt.query_map(params![tag, text], row_to_prompt)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut prompts = stmt.query_map(params![tag, text, app], row_to_prompt)?.collect::<rusqlite::Result<Vec<_>>>()?;
         let all_tags = self.tag_map()?;
         for p in &mut prompts {
             if let Some(t) = all_tags.get(&p.id) {
@@ -302,6 +332,41 @@ impl Store {
         )?;
         let rows = stmt.query_map([], |r| Ok(TagCount { tag: r.get(0)?, count: r.get(1)? }))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every source app with its prompt count, most prompts first.
+    pub fn apps(&self) -> Result<Vec<AppCount>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source_app, COUNT(*),
+                    (SELECT q.source_bundle FROM prompts q WHERE q.source_app = p.source_app AND q.source_bundle IS NOT NULL
+                     ORDER BY q.created_at DESC LIMIT 1)
+             FROM prompts p WHERE source_app IS NOT NULL GROUP BY source_app ORDER BY COUNT(*) DESC, source_app COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], |r| Ok(AppCount { name: r.get(0)?, count: r.get(1)?, bundle: r.get(2)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Store or replace the icon for an app bundle.
+    pub fn save_app_icon(&mut self, bundle_id: &str, icon: &AppIcon, now: Millis) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO app_icons (bundle_id, width, height, rgba, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(bundle_id) DO UPDATE SET width = ?2, height = ?3, rgba = ?4, updated_at = ?5",
+            params![bundle_id, icon.width, icon.height, icon.rgba, now],
+        )?;
+        Ok(())
+    }
+
+    /// Every saved app icon by bundle id.
+    pub fn app_icons(&self) -> Result<std::collections::HashMap<String, AppIcon>> {
+        let mut stmt = self.conn.prepare("SELECT bundle_id, width, height, rgba FROM app_icons")?;
+        let mut map = std::collections::HashMap::new();
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, u32>(2)?, r.get::<_, Vec<u8>>(3)?)))? {
+            let (id, w, h, rgba) = row?;
+            if let Some(icon) = AppIcon::new(w, h, rgba) {
+                map.insert(id, icon);
+            }
+        }
+        Ok(map)
     }
 
     /// Library stats. `utc_offset_secs` places day boundaries in the user's local time.
@@ -359,7 +424,7 @@ impl Store {
 const DAY_MS: i64 = 86_400_000;
 
 const SELECT_PROMPT: &str =
-    "SELECT p.id, p.title, p.body, p.source_app, p.created_at, p.updated_at, p.last_used_at, p.use_count, p.pinned FROM prompts p";
+    "SELECT p.id, p.title, p.body, p.source_app, p.created_at, p.updated_at, p.last_used_at, p.use_count, p.pinned, p.source_bundle FROM prompts p";
 
 fn row_to_prompt(r: &rusqlite::Row<'_>) -> rusqlite::Result<Prompt> {
     Ok(Prompt {
@@ -373,7 +438,12 @@ fn row_to_prompt(r: &rusqlite::Row<'_>) -> rusqlite::Result<Prompt> {
         last_used_at: r.get(6)?,
         use_count: r.get(7)?,
         pinned: r.get(8)?,
+        source_bundle: r.get(9)?,
     })
+}
+
+fn clean(s: Option<String>) -> Option<String> {
+    s.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
 fn write_tags(tx: &rusqlite::Transaction<'_>, id: i64, tags: &[String]) -> Result<()> {
@@ -495,6 +565,54 @@ mod tests {
         assert_eq!(st.daily.len(), 14);
         assert_eq!(st.daily.last().unwrap().uses, 1);
         assert_eq!(st.daily.iter().map(|d| d.uses).sum::<u32>(), 2);
+    }
+
+    #[test]
+    fn source_apps_are_listed_filtered_and_keep_icons() {
+        let mut s = store();
+        let from = |app: &str, bundle: &str| NewPrompt {
+            source_app: Some(app.into()),
+            source_bundle: Some(bundle.into()),
+            ..Default::default()
+        };
+        let a = s.add(NewPrompt { body: "one".into(), ..from("Slack", "com.tinyspeck.slackmacgap") }, T0).unwrap().id();
+        s.add(NewPrompt { body: "two".into(), ..from("Slack", "com.tinyspeck.slackmacgap") }, T0 + 1).unwrap();
+        let c = s.add(NewPrompt { body: "three".into(), ..from("Zed", "dev.zed.Zed") }, T0 + 2).unwrap().id();
+        add(&mut s, "four", &[], T0 + 3);
+
+        let apps = s.apps().unwrap();
+        assert_eq!(apps.iter().map(|a| (a.name.as_str(), a.count)).collect::<Vec<_>>(), vec![("Slack", 2), ("Zed", 1)]);
+        assert_eq!(apps[1].bundle.as_deref(), Some("dev.zed.Zed"));
+        assert_eq!(s.get(a).unwrap().source_bundle.as_deref(), Some("com.tinyspeck.slackmacgap"));
+        let zed: Vec<_> = s.list(&ListQuery { app: Some("Zed".into()), ..Default::default() }).unwrap().iter().map(|p| p.id).collect();
+        assert_eq!(zed, vec![c]);
+
+        let icon = AppIcon::new(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        s.save_app_icon("dev.zed.Zed", &icon, T0).unwrap();
+        s.save_app_icon("dev.zed.Zed", &icon, T0 + 1).unwrap();
+        assert_eq!(s.app_icons().unwrap().get("dev.zed.Zed"), Some(&icon));
+        assert!(AppIcon::new(2, 2, vec![0; 3]).is_none());
+    }
+
+    #[test]
+    fn version_1_files_are_upgraded() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE prompts (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, source_app TEXT,
+                 created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_used_at INTEGER,
+                 use_count INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0);
+             CREATE UNIQUE INDEX prompts_body ON prompts(body);
+             CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+             CREATE TABLE prompt_tags (prompt_id INTEGER NOT NULL, tag_id INTEGER NOT NULL, PRIMARY KEY (prompt_id, tag_id));
+             CREATE TABLE uses (id INTEGER PRIMARY KEY, prompt_id INTEGER NOT NULL, used_at INTEGER NOT NULL, kind TEXT NOT NULL);
+             INSERT INTO prompts (title, body, source_app, created_at, updated_at) VALUES ('old', 'old', 'Notes', 1, 1);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        let s = Store::init(conn).unwrap();
+        let p = &s.all().unwrap()[0];
+        assert_eq!((p.body.as_str(), p.source_app.as_deref(), p.source_bundle.as_deref()), ("old", Some("Notes"), None));
+        assert_eq!(s.apps().unwrap()[0].name, "Notes");
     }
 
     #[test]

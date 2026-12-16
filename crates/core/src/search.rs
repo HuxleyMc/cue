@@ -7,10 +7,12 @@ use crate::model::{Millis, Prompt};
 ///
 /// Every whitespace-separated query word must match the title, a tag or the body. A word
 /// scores highest as a title word prefix, then as a tag, then anywhere in the title, then
-/// as a loose in-order subsequence of the title, then anywhere in the body.
+/// as a loose in-order subsequence of the title, then as the source app's name, then anywhere
+/// in the body.
 pub fn match_score(query: &str, prompt: &Prompt) -> Option<f32> {
     let title = prompt.title.to_lowercase();
     let body = prompt.body.to_lowercase();
+    let app = prompt.source_app.as_deref().unwrap_or("").to_lowercase();
     let mut total = 0.0;
     let mut words = 0;
     for word in query.split_whitespace() {
@@ -27,6 +29,8 @@ pub fn match_score(query: &str, prompt: &Prompt) -> Option<f32> {
             6.0
         } else if is_subsequence(&w, &title) {
             3.0
+        } else if app.split(|c: char| !c.is_alphanumeric()).any(|t| t.starts_with(&w)) {
+            2.5
         } else if body.contains(&w) {
             2.0
         } else {
@@ -85,6 +89,7 @@ mod tests {
             body: body.into(),
             tags: tags.iter().map(|t| t.to_string()).collect(),
             source_app: None,
+            source_bundle: None,
             created_at: id,
             updated_at: id,
             last_used_at: None,
@@ -128,5 +133,14 @@ mod tests {
     fn empty_query_lists_all_and_respects_limit() {
         let ps = [p(1, "a", "", &[], 0), p(2, "b", "", &[], 3), p(3, "c", "", &[], 0)];
         assert_eq!(rank(&ps, "", 0, 2), vec![1, 2]);
+    }
+
+    #[test]
+    fn app_name_matches_when_nothing_else_does() {
+        let mut slack = p(1, "Summarise this thread", "three bullets", &[], 0);
+        slack.source_app = Some("Slack".into());
+        let other = p(2, "Something else", "nothing", &[], 0);
+        assert!(match_score("slack", &slack).is_some());
+        assert!(match_score("slack", &other).is_none());
     }
 }

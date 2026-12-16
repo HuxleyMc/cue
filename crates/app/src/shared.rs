@@ -84,3 +84,38 @@ pub fn tray_icon() -> TrayIcon {
     }
     TrayIcon::rgba(SIZE, SIZE, px).template(true)
 }
+
+/// App icons ready to draw, by bundle id. Pixels are made once per icon so the GPU texture is
+/// reused across frames.
+#[derive(Default)]
+pub struct Icons(std::collections::HashMap<String, rune::Pixels>);
+
+impl Icons {
+    /// Pick up any icons saved since the last call.
+    pub fn refresh(&mut self, store: &Store) {
+        for (bundle, icon) in store.app_icons().unwrap_or_default() {
+            self.0.entry(bundle).or_insert_with(|| rune::Pixels::from_rgba(icon.width, icon.height, icon.rgba));
+        }
+    }
+
+    /// The app's icon at `size`, or a rounded square with its first letter when there's no icon.
+    pub fn badge(&self, app: Option<&str>, bundle: Option<&str>, size: f32, dark: bool) -> rune::El {
+        use rune::{Color, el, text};
+        if let Some(px) = bundle.and_then(|b| self.0.get(b)) {
+            return el().size(size, size).pixels(px);
+        }
+        let letter = app.and_then(|a| a.chars().find(|c| c.is_alphanumeric())).map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "·".into());
+        let hue = app.map(|a| a.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))).unwrap_or(0);
+        let fill = if app.is_none() {
+            if dark { Color::WHITE.alpha(0.08) } else { Color::BLACK.alpha(0.06) }
+        } else {
+            rune::tok::accent((hue % 6) as usize, dark).alpha(0.85)
+        };
+        rune::row()
+            .size(size, size)
+            .radius(size * 0.24)
+            .center()
+            .fill(fill)
+            .child(text(letter).font(rune::TextStyle::new(size * 0.5, 600.0).lh(size * 0.6)).color(Color::WHITE))
+    }
+}

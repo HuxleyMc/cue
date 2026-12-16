@@ -9,7 +9,7 @@ use rune::{
 };
 
 use crate::library::Library;
-use crate::shared::{Db, lock};
+use crate::shared::{Db, Icons, lock};
 
 const MAX_RESULTS: usize = 8;
 
@@ -21,19 +21,23 @@ pub struct Quick {
     pub all: Vec<Prompt>,
     pub results: Vec<usize>,
     pub picked: usize,
+    pub icons: Icons,
 }
 
 impl Quick {
     pub fn new(db: Db, me: AppHandle<Quick>, library: AppHandle<Library>) -> Self {
         let mut query = TextEdit::new("");
         query.focused = true;
-        let mut q = Quick { db, me, library, query, all: Vec::new(), results: Vec::new(), picked: 0 };
+        let mut q = Quick { db, me, library, query, all: Vec::new(), results: Vec::new(), picked: 0, icons: Icons::default() };
         q.reload();
         q
     }
 
     pub fn reload(&mut self) {
-        self.all = lock(&self.db).all().unwrap_or_default();
+        let store = lock(&self.db);
+        self.all = store.all().unwrap_or_default();
+        self.icons.refresh(&store);
+        drop(store);
         self.refilter();
     }
 
@@ -169,6 +173,7 @@ pub fn view(s: &Quick, cx: &mut Cx<Quick>) -> El {
                         s.picked = row_i;
                         s.use_picked(false, tx);
                     })
+                    .child(s.icons.badge(p.source_app.as_deref(), p.source_bundle.as_deref(), 26.0, dark))
                     .child(body)
                     .child(text(meta).font(type_::LABEL).color(fg2)),
             );

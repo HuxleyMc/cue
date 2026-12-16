@@ -8,7 +8,7 @@ pub fn capture_selection() -> Result<Captured, CaptureError> {
     if text.trim().is_empty() {
         return Err(CaptureError::NothingSelected);
     }
-    Ok(Captured { text, source_app: None })
+    Ok(Captured { text, ..Default::default() })
 }
 
 /// Always true off macOS: there's no Accessibility gate to pass.
@@ -18,5 +18,10 @@ pub fn is_trusted(_prompt: bool) -> bool {
 
 /// Synthesised paste isn't implemented off macOS. Returns false so the caller copies instead.
 pub fn paste_text(_text: &str) -> bool {
+    false
+}
+
+/// Nothing to open off macOS.
+pub fn open_accessibility_settings() -> bool {
     false
 }

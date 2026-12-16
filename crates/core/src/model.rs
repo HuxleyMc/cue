@@ -17,6 +17,8 @@ pub struct Prompt {
     pub tags: Vec<String>,
     /// Name of the app the text was captured from, when known.
     pub source_app: Option<String>,
+    /// That app's bundle identifier (macOS), used to find its icon.
+    pub source_bundle: Option<String>,
     pub created_at: Millis,
     pub updated_at: Millis,
     pub last_used_at: Option<Millis>,
@@ -50,6 +52,21 @@ impl Prompt {
     }
 }
 
+/// An app icon as straight-alpha RGBA8 pixels, rows top first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppIcon {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl AppIcon {
+    /// None unless `rgba` holds exactly `width * height` pixels.
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Option<Self> {
+        (width > 0 && height > 0 && rgba.len() == width as usize * height as usize * 4).then_some(AppIcon { width, height, rgba })
+    }
+}
+
 /// What a capture or a manual "New prompt" hands to the store.
 #[derive(Clone, Debug, Default)]
 pub struct NewPrompt {
@@ -58,6 +75,7 @@ pub struct NewPrompt {
     pub title: Option<String>,
     pub tags: Vec<String>,
     pub source_app: Option<String>,
+    pub source_bundle: Option<String>,
 }
 
 impl NewPrompt {
@@ -170,6 +188,7 @@ mod tests {
             body: body.into(),
             tags: vec![],
             source_app: None,
+            source_bundle: None,
             created_at: 0,
             updated_at: 0,
             last_used_at: None,

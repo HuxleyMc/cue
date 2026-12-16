@@ -59,6 +59,20 @@ const LIBRARY_SCENES: &[(&str, fn(&mut Library))] = &[
     ("permission", |s| {
         demo_library(s);
         s.needs_permission = true;
+        s.bundled = true;
+    }),
+    ("terminal", |s| {
+        demo_library(s);
+        s.needs_permission = true;
+        s.bundled = false;
+    }),
+    ("app", |s| {
+        demo_library(s);
+        s.app = Some("Android Studio".into());
+        s.reload();
+        if let Some(id) = s.prompts.first().map(|p| p.id) {
+            s.select(id);
+        }
     }),
 ];
 
@@ -120,7 +134,13 @@ fn main() {
         let library = library
             .init({
                 let (db, me, quick, tray) = (db.clone(), lib_h.clone(), quick_h.clone(), tray.clone());
-                move || Library::new(db, me, quick, tray)
+                move || {
+                    let mut lib = Library::new(db, me, quick, tray);
+                    if !headless {
+                        lib.start_setup();
+                    }
+                    lib
+                }
             })
             .global_double_press(ShortcutModifier::Shift, library::on_capture)
             .global_shortcut("ctrl+alt+s", library::on_capture);

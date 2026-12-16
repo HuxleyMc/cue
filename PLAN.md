@@ -24,7 +24,7 @@ Name: Cue (picked 2026-12-17).
 
 - Reading the selected text: Accessibility API (`AXUIElementCopyAttributeValue` on the focused element's `AXSelectedText`).
 - Fallback for apps that don't expose it (Electron apps, some terminals): post ⌘C with `CGEventPost`, wait for the pasteboard change count to move, read it, then put the old clipboard back.
-- Name of the source app: `AXFocusedApplication` → `AXTitle`.
+- Source app: `NSWorkspace.frontmostApplication` for its name, bundle id and icon (drawn to a 64px bitmap and kept once per app), with `AXFocusedApplication` → `AXTitle` as the fallback name.
 - Paste into the front app after picking a prompt: post ⌘V the same way.
 - Asking for Accessibility permission: `AXIsProcessTrustedWithOptions` with the prompt flag.
 
@@ -44,8 +44,9 @@ through its `AppHandle::update`.
 
 ## Data model (SQLite, `~/Library/Application Support/Cue/prompts.db`)
 
-- `prompts`: id, title, body (unique), source_app, created_at, updated_at, last_used_at, use_count, pinned
+- `prompts`: id, title, body (unique), source_app, source_bundle, created_at, updated_at, last_used_at, use_count, pinned
 - `tags` + `prompt_tags`: many-to-many, tags normalised to lowercase-with-dashes
+- `app_icons`: one RGBA icon per bundle id, for the library and quick find
 - `uses`: one row per copy/paste (prompt_id, used_at, kind) for stats over time
 - Schema version in `PRAGMA user_version`, migrations in `Store::migrate`
 
@@ -71,11 +72,13 @@ closes. Clicking away closes it.
 
 ## Permissions (macOS)
 
-- **Accessibility**: needed to read the selection and to post ⌘C/⌘V. The app asks on first capture
-  and the Library shows a banner until it's granted. Without it, double-Shift still fires but can only
-  report "Needs Accessibility".
-- Unsigned dev builds lose the Accessibility grant on every rebuild (macOS ties it to the binary's
-  signature). Sign with a stable dev certificate, or run from a bundle made by `rune bundle`.
+- **Accessibility**: needed to read the selection and to post ⌘C/⌘V. The app asks on first launch,
+  the Library shows a setup guide with a button that opens the Accessibility pane, and Cue polls
+  until it's granted, so no restart. Without it, double-Shift still fires but can only report
+  "Needs Accessibility".
+- Ad-hoc builds lose the Accessibility grant on every rebuild (macOS ties it to the signature).
+  `scripts/bundle-mac.sh` makes and reuses a self-signed "Cue Local Signing" certificate so the
+  grant survives, and clears Cue's stale entry when the signer changes.
 - No network, no Input Monitoring, no Full Disk Access.
 
 ## Risks of building on a pre-release framework
@@ -93,5 +96,7 @@ closes. Clicking away closes it.
 1. ✅ Core: store, tags, sorting, quick-find ranking, stats, with tests.
 2. ✅ App shell: library window, quick-find popup, tray, shortcuts (headless-checked on Linux).
 3. ⏳ macOS capture and paste (written, needs a first run on a Mac).
-4. Next: settings (choose shortcuts with `rune_kit::ShortcutRecorder`, launch at login), import/export JSON,
+4. ✅ App bundle with stable local signing, guided Accessibility setup, source app and icon per
+   prompt with a "Saved from" filter (Mac parts need a first run on a Mac).
+5. Next: settings (choose shortcuts with `rune_kit::ShortcutRecorder`, launch at login), import/export JSON,
    `{{placeholders}}` in prompts filled at paste time, Spotlight indexing via `rune::spotlight_index`.

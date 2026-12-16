@@ -66,7 +66,22 @@ unsafe extern "C" {
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {
     static NSPasteboardTypeString: Id;
+    static NSDeviceRGBColorSpace: Id;
 }
+
+/// AppKit's NSRect (CGRect): four doubles, passed by value.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+const NSCompositingOperationSourceOver: usize = 2;
+/// Side of the square app icon kept with each source app, in pixels.
+const ICON_PX: usize = 64;
 
 #[link(name = "objc")]
 unsafe extern "C" {
@@ -148,6 +163,127 @@ pub fn is_trusted(prompt: bool) -> bool {
     }
 }
 
+/// Opens System Settings at Privacy & Security › Accessibility.
+pub fn open_accessibility_settings() -> bool {
+    std::process::Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        .spawn()
+        .is_ok()
+}
+
+fn class(name: &str) -> Id {
+    let c = CString::new(name).expect("class names have no NUL");
+    // SAFETY: looks up a class by name; null if missing.
+    unsafe { objc_getClass(c.as_ptr()) }
+}
+
+/// `[obj name]` for a selector with no arguments that returns an object (or nil).
+fn send_id(obj: Id, name: &str) -> Id {
+    if obj.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: callers only use selectors that take no arguments and return an object pointer.
+    unsafe {
+        let send: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        send(obj, sel(name))
+    }
+}
+
+/// The app in front, from NSWorkspace: its name, bundle id and a small icon.
+struct FrontApp {
+    name: Option<String>,
+    bundle: Option<String>,
+    icon: Option<cue_core::AppIcon>,
+}
+
+fn front_app() -> FrontApp {
+    let workspace = send_id(class("NSWorkspace"), "sharedWorkspace");
+    let app = send_id(workspace, "frontmostApplication");
+    if app.is_null() {
+        return FrontApp { name: None, bundle: None, icon: None };
+    }
+    let name = string_from_cf(send_id(app, "localizedName") as CFStringRef).filter(|n| !n.is_empty());
+    let bundle = string_from_cf(send_id(app, "bundleIdentifier") as CFStringRef).filter(|b| !b.is_empty());
+    let icon = render_icon(send_id(app, "icon"));
+    FrontApp { name, bundle, icon }
+}
+
+/// Draws an NSImage into a 64×64 RGBA bitmap and returns straight-alpha pixels.
+fn render_icon(image: Id) -> Option<cue_core::AppIcon> {
+    if image.is_null() {
+        return None;
+    }
+    let n = ICON_PX as isize;
+    // SAFETY: standard NSBitmapImageRep / NSGraphicsContext calls with matching signatures.
+    // The rep owns its buffer; we copy the pixels out before releasing it.
+    unsafe {
+        let alloc = send_id(class("NSBitmapImageRep"), "alloc");
+        let init: unsafe extern "C" fn(Id, Sel, *mut *mut u8, isize, isize, isize, isize, i8, i8, Id, isize, isize) -> Id =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let rep = init(
+            alloc,
+            sel("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:"),
+            std::ptr::null_mut(),
+            n,
+            n,
+            8,
+            4,
+            1,
+            0,
+            NSDeviceRGBColorSpace,
+            n * 4,
+            32,
+        );
+        if rep.is_null() {
+            return None;
+        }
+        let ctx_class = class("NSGraphicsContext");
+        let with_rep: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let ctx = with_rep(ctx_class, sel("graphicsContextWithBitmapImageRep:"), rep);
+        let mut out = None;
+        if !ctx.is_null() {
+            let void0: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let void1: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let draw: unsafe extern "C" fn(Id, Sel, NSRect, NSRect, usize, f64) = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            void0(ctx_class, sel("saveGraphicsState"));
+            void1(ctx_class, sel("setCurrentContext:"), ctx);
+            let size = ICON_PX as f64;
+            draw(
+                image,
+                sel("drawInRect:fromRect:operation:fraction:"),
+                NSRect { x: 0.0, y: 0.0, w: size, h: size },
+                NSRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+                NSCompositingOperationSourceOver,
+                1.0,
+            );
+            void0(ctx, sel("flushGraphics"));
+            void0(ctx_class, sel("restoreGraphicsState"));
+            let data: unsafe extern "C" fn(Id, Sel) -> *const u8 = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let ptr = data(rep, sel("bitmapData"));
+            if !ptr.is_null() {
+                let mut rgba = std::slice::from_raw_parts(ptr, ICON_PX * ICON_PX * 4).to_vec();
+                unpremultiply(&mut rgba);
+                out = cue_core::AppIcon::new(ICON_PX as u32, ICON_PX as u32, rgba);
+            }
+        }
+        let release: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        release(rep, sel("release"));
+        out.filter(|icon| icon.rgba.chunks_exact(4).any(|px| px[3] != 0))
+    }
+}
+
+/// AppKit bitmaps hold premultiplied colour; Rune wants straight alpha.
+fn unpremultiply(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a != 0 && a != 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+}
+
 fn front_app_name(system: AXUIElementRef) -> Option<String> {
     let app = ax_copy(system, "AXFocusedApplication");
     if app.0.is_null() {
@@ -174,11 +310,13 @@ pub fn capture_selection() -> Result<Captured, CaptureError> {
     let _pool = Pool::new();
     // SAFETY: returns a +1 system-wide AX element.
     let system = Cf(unsafe { AXUIElementCreateSystemWide() });
-    let source_app = front_app_name(system.0);
+    let front = front_app();
+    let source_app = front.name.or_else(|| front_app_name(system.0));
+    let found = |text| Captured { text, source_app: source_app.clone(), source_bundle: front.bundle.clone(), icon: front.icon.clone() };
     if let Some(text) = ax_selected_text(system.0) {
-        return Ok(Captured { text, source_app });
+        return Ok(found(text));
     }
-    copy_via_keystroke().map(|text| Captured { text, source_app }).ok_or(CaptureError::NothingSelected)
+    copy_via_keystroke().map(found).ok_or(CaptureError::NothingSelected)
 }
 
 fn copy_via_keystroke() -> Option<String> {

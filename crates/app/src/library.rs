@@ -1,12 +1,15 @@
 //! The library window: browse by tag, search, sort, edit, copy, and see usage stats.
 
-use cue_core::{AddOutcome, ListQuery, NewPrompt, Prompt, SortBy, Stats, TagCount, UseKind, now_millis};
+use cue_core::{AddOutcome, AppCount, ListQuery, NewPrompt, Prompt, SortBy, Stats, TagCount, UseKind, now_millis};
 use rune::tok::{self, type_};
 use rune::{AppHandle, Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text, text_input};
 
 use crate::capture::{CaptureError, Captured};
 use crate::quick::Quick;
-use crate::shared::{Db, TraySlot, flash_tray, local_offset_secs, lock};
+use crate::shared::{Db, Icons, TraySlot, flash_tray, local_offset_secs, lock};
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -22,9 +25,13 @@ pub struct Library {
     pub tab: Tab,
     pub search: TextEdit,
     pub tag: Option<String>,
+    /// Only prompts saved from this app.
+    pub app: Option<String>,
     pub sort: SortBy,
     pub prompts: Vec<Prompt>,
     pub tags: Vec<TagCount>,
+    pub apps: Vec<AppCount>,
+    pub icons: Icons,
     pub total: usize,
     /// Selected prompt, or None for a new draft when `drafting`.
     pub selected: Option<i64>,
@@ -35,6 +42,10 @@ pub struct Library {
     pub stats: Option<Stats>,
     pub notice: Option<String>,
     pub needs_permission: bool,
+    /// Running as Cue.app (so macOS can list it under Accessibility), not a bare binary.
+    pub bundled: bool,
+    /// A thread is waiting for Accessibility to be turned on.
+    pub watching: Arc<AtomicBool>,
 }
 
 impl Library {
@@ -47,9 +58,12 @@ impl Library {
             tab: Tab::Prompts,
             search: TextEdit::new(""),
             tag: None,
+            app: None,
             sort: SortBy::Created,
             prompts: Vec::new(),
             tags: Vec::new(),
+            apps: Vec::new(),
+            icons: Icons::default(),
             total: 0,
             selected: None,
             drafting: false,
@@ -59,6 +73,8 @@ impl Library {
             stats: None,
             notice: None,
             needs_permission: !crate::capture::is_trusted(false),
+            bundled: crate::capture::running_from_bundle(),
+            watching: Arc::new(AtomicBool::new(false)),
         };
         l.reload();
         l.select_first();
@@ -68,14 +84,23 @@ impl Library {
     /// Re-read the list, tags and stats from the store. Keeps the selection and any edits.
     pub fn reload(&mut self) {
         let store = lock(&self.db);
-        let q = ListQuery { tag: self.tag.clone(), text: Some(self.search.text.clone()), sort: self.sort };
+        let q = ListQuery { tag: self.tag.clone(), app: self.app.clone(), text: Some(self.search.text.clone()), sort: self.sort };
         self.prompts = store.list(&q).unwrap_or_default();
         self.tags = store.tags().unwrap_or_default();
+        self.apps = store.apps().unwrap_or_default();
+        self.icons.refresh(&store);
         self.total = store.all().map(|a| a.len()).unwrap_or(0);
         self.stats = store.stats(now_millis(), local_offset_secs()).ok();
-        if self.tag.as_ref().is_some_and(|t| !self.tags.iter().any(|c| &c.tag == t)) {
+        let stale_tag = self.tag.as_ref().is_some_and(|t| !self.tags.iter().any(|c| &c.tag == t));
+        let stale_app = self.app.as_ref().is_some_and(|a| !self.apps.iter().any(|c| &c.name == a));
+        if stale_tag || stale_app {
             drop(store);
-            self.tag = None;
+            if stale_tag {
+                self.tag = None;
+            }
+            if stale_app {
+                self.app = None;
+            }
             self.reload();
         }
     }
@@ -130,7 +155,7 @@ impl Library {
                     .and_then(|_| store.set_tags(id, &tags))
                     .map(|_| id),
                 None => store
-                    .add(NewPrompt { body: self.body_edit.text.clone(), title: Some(self.title_edit.text.clone()), tags, source_app: None }, now)
+                    .add(NewPrompt { body: self.body_edit.text.clone(), title: Some(self.title_edit.text.clone()), tags, source_app: None, source_bundle: None }, now)
                     .map(AddOutcome::id),
             }
         };
@@ -182,8 +207,14 @@ impl Library {
     pub fn after_capture(&mut self, result: Result<Captured, CaptureError>) {
         match result {
             Ok(c) => {
-                let new = NewPrompt { body: c.text, source_app: c.source_app, ..Default::default() };
-                let outcome = lock(&self.db).add(new, now_millis());
+                let now = now_millis();
+                let outcome = {
+                    let mut store = lock(&self.db);
+                    if let (Some(bundle), Some(icon)) = (&c.source_bundle, &c.icon) {
+                        let _ = store.save_app_icon(bundle, icon, now);
+                    }
+                    store.add(NewPrompt { body: c.text, source_app: c.source_app, source_bundle: c.source_bundle, ..Default::default() }, now)
+                };
                 match outcome {
                     Ok(AddOutcome::Added(id)) => {
                         flash_tray(&self.tray, "Saved");
@@ -208,10 +239,52 @@ impl Library {
             Err(CaptureError::NeedsPermission) => {
                 flash_tray(&self.tray, "Needs access");
                 self.needs_permission = true;
-                self.notice = Some(CaptureError::NeedsPermission.message().into());
+                self.notice = None;
+                self.watch_permission();
                 self.me.open();
             }
         }
+    }
+
+    /// First launch: if Accessibility is off, show the setup banner, let macOS ask once, and
+    /// wait for the switch to be turned on.
+    pub fn start_setup(&mut self) {
+        if !cfg!(target_os = "macos") || !self.needs_permission {
+            return;
+        }
+        // Shows macOS's own "Cue would like to control this computer" dialog the first time.
+        crate::capture::is_trusted(true);
+        self.watch_permission();
+    }
+
+    /// Checks every second until Accessibility is on, then clears the banner. No restart needed.
+    pub fn watch_permission(&self) {
+        if self.watching.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (me, watching) = (self.me.clone(), self.watching.clone());
+        std::thread::spawn(move || {
+            // Give up after an hour; any capture attempt starts a new watch.
+            for _ in 0..3600 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if crate::capture::is_trusted(false) {
+                    me.update(|l, _| {
+                        l.needs_permission = false;
+                        l.notice = Some("Cue can read your selection now. Select text in any app and tap Shift twice.".into());
+                    });
+                    break;
+                }
+            }
+            watching.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn show_all(&mut self) {
+        self.tab = Tab::Prompts;
+        self.tag = None;
+        self.app = None;
+        self.reload();
+        self.select_first();
     }
 }
 
@@ -259,7 +332,11 @@ fn chip(p: &Palette, key: impl Into<String>, label: impl Into<String>, on: bool)
 }
 
 fn sidebar_item(p: &Palette, key: String, label: String, count: usize, on: bool) -> El {
-    row()
+    sidebar_item_with(p, key, label, count, on, None)
+}
+
+fn sidebar_item_with(p: &Palette, key: String, label: String, count: usize, on: bool, lead: Option<El>) -> El {
+    let mut item = row()
         .key(key)
         .role("button")
         .label(label.clone())
@@ -268,8 +345,11 @@ fn sidebar_item(p: &Palette, key: String, label: String, count: usize, on: bool)
         .gap(6.0)
         .radius(6.0)
         .center_y()
-        .fill(if on { p.accent.alpha(0.9) } else { Color::TRANSPARENT })
-        .child(text(label).font(type_::BODY).color(if on { Color::WHITE } else { p.t.text }).max_lines(1))
+        .fill(if on { p.accent.alpha(0.9) } else { Color::TRANSPARENT });
+    if let Some(lead) = lead {
+        item = item.child(lead);
+    }
+    item.child(text(label).font(type_::BODY).color(if on { Color::WHITE } else { p.t.text }).max_lines(1))
         .child(spacer())
         .child(text(count.to_string()).font(type_::LABEL).color(if on { Color::WHITE.alpha(0.8) } else { p.t.text_secondary }))
 }
@@ -287,12 +367,8 @@ fn sidebar(s: &Library, p: &Palette) -> El {
             })),
     );
     col_ = col_.child(
-        sidebar_item(p, "tag-all".into(), "All prompts".into(), s.total, s.tag.is_none() && s.tab == Tab::Prompts).on_press(|s: &mut Library| {
-            s.tab = Tab::Prompts;
-            s.tag = None;
-            s.reload();
-            s.select_first();
-        }),
+        sidebar_item(p, "tag-all".into(), "All prompts".into(), s.total, s.tag.is_none() && s.app.is_none() && s.tab == Tab::Prompts)
+            .on_press(|s: &mut Library| s.show_all()),
     );
     if !s.tags.is_empty() {
         col_ = col_.child(text("Tags").font(type_::LABEL).color(p.t.text_secondary).pt(12.0).pb(4.0).px(10.0));
@@ -303,14 +379,32 @@ fn sidebar(s: &Library, p: &Palette) -> El {
         col_ = col_.child(sidebar_item(p, format!("tag-{tag}"), format!("#{tag}"), tc.count as usize, on).on_press(move |s: &mut Library| {
             s.tab = Tab::Prompts;
             s.tag = Some(tag.clone());
+            s.app = None;
             s.reload();
             s.select_first();
         }));
     }
+    if !s.apps.is_empty() {
+        col_ = col_.child(text("Saved from").font(type_::LABEL).color(p.t.text_secondary).pt(12.0).pb(4.0).px(10.0));
+    }
+    for ac in &s.apps {
+        let name = ac.name.clone();
+        let on = s.tab == Tab::Prompts && s.app.as_deref() == Some(name.as_str());
+        let badge = s.icons.badge(Some(&ac.name), ac.bundle.as_deref(), 18.0, p.dark);
+        col_ = col_.child(
+            sidebar_item_with(p, format!("app-{name}"), name.clone(), ac.count as usize, on, Some(badge)).on_press(move |s: &mut Library| {
+                s.tab = Tab::Prompts;
+                s.app = Some(name.clone());
+                s.tag = None;
+                s.reload();
+                s.select_first();
+            }),
+        );
+    }
     col_.scroll(ScrollSpec::default()).fill(if p.dark { Color::BLACK.alpha(0.15) } else { Color::BLACK.alpha(0.03) })
 }
 
-fn list_row(p: &Palette, prompt: &Prompt, on: bool) -> El {
+fn list_row(p: &Palette, icons: &Icons, prompt: &Prompt, on: bool) -> El {
     let id = prompt.id;
     let fg = if on { Color::WHITE } else { p.t.text };
     let fg2 = if on { Color::WHITE.alpha(0.8) } else { p.t.text_secondary };
@@ -321,20 +415,24 @@ fn list_row(p: &Palette, prompt: &Prompt, on: bool) -> El {
     meta.extend(prompt.tags.iter().map(|t| format!("#{t}")));
     meta.push(prompt.uses_label());
     let snippet = prompt.preview();
-    let mut item = col()
+    let mut text_col = col().grow(1.0).min_w(0.0).gap(3.0).child(text(prompt.title.clone()).font(type_::BODY).color(fg).max_lines(1));
+    if !snippet.is_empty() {
+        text_col = text_col.child(text(snippet).font(type_::LABEL).color(fg2).max_lines(2));
+    }
+    text_col = text_col.child(text(meta.join("  ·  ")).font(type_::LABEL).color(fg2.alpha(0.85)).max_lines(1));
+    let mut item = row()
         .key(format!("prompt-{id}"))
         .role("button")
         .label(prompt.title.clone())
         .padding(10.0)
-        .gap(3.0)
+        .gap(10.0)
         .radius(8.0)
         .fill(if on { p.accent.alpha(0.9) } else { Color::TRANSPARENT })
-        .on_press(move |s: &mut Library| s.select(id))
-        .child(text(prompt.title.clone()).font(type_::BODY).color(fg).max_lines(1));
-    if !snippet.is_empty() {
-        item = item.child(text(snippet).font(type_::LABEL).color(fg2).max_lines(2));
+        .on_press(move |s: &mut Library| s.select(id));
+    if prompt.source_app.is_some() {
+        item = item.child(col().pt(2.0).child(icons.badge(prompt.source_app.as_deref(), prompt.source_bundle.as_deref(), 22.0, p.dark)));
     }
-    item.child(text(meta.join("  ·  ")).font(type_::LABEL).color(fg2.alpha(0.85)).max_lines(1))
+    item.child(text_col)
 }
 
 fn list_pane(s: &Library, p: &Palette) -> El {
@@ -378,7 +476,7 @@ fn list_pane(s: &Library, p: &Palette) -> El {
         list = list.child(text(msg).font(type_::BODY).color(p.t.text_secondary).padding(16.0));
     }
     for prompt in &s.prompts {
-        list = list.child(list_row(p, prompt, s.selected == Some(prompt.id)));
+        list = list.child(list_row(p, &s.icons, prompt, s.selected == Some(prompt.id)));
     }
     col()
         .key("list-pane")
@@ -549,6 +647,52 @@ fn ago(ms: i64) -> String {
     }
 }
 
+/// Setup steps for Accessibility, shown until Cue notices the switch is on.
+fn permission_banner(s: &Library, p: &Palette) -> El {
+    let (headline, steps): (&str, &[&str]) = if s.bundled {
+        (
+            "Let Cue read your selection",
+            &[
+                "1. Open Accessibility settings.",
+                "2. Turn on Cue. If it isn't in the list, press + and choose Cue in Applications.",
+                "3. Come back here. Cue notices as soon as it's on, no restart needed.",
+            ],
+        )
+    } else {
+        (
+            "Cue is running from the terminal",
+            &[
+                "macOS lists your terminal app under Accessibility instead of Cue.",
+                "Run make install to get Cue.app, then open it from Applications.",
+                "Or turn on your terminal app in Accessibility for now.",
+            ],
+        )
+    };
+    let mut steps_col = col().gap(2.0).grow(1.0).child(text(headline).font(type_::BODY).color(p.t.text));
+    for line in steps {
+        steps_col = steps_col.child(text(*line).font(type_::LABEL).color(p.t.text_secondary));
+    }
+    let watching = s.watching.load(Ordering::SeqCst);
+    row()
+        .key("permission-banner")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(14.0)
+        .center_y()
+        .fill(Color { r: 0.95, g: 0.65, b: 0.15, a: if p.dark { 0.18 } else { 0.22 } })
+        .child(steps_col)
+        .child(
+            col()
+                .gap(6.0)
+                .child(chip(p, "permission-open", "Open Accessibility settings", true).on_press(|s: &mut Library| {
+                    crate::capture::open_accessibility_settings();
+                    s.watch_permission();
+                }))
+                .child(text(if watching { "Waiting for access…" } else { " " }).font(type_::LABEL).color(p.t.text_secondary)),
+        )
+}
+
 pub fn view(s: &Library, cx: &mut Cx<Library>) -> El {
     let dark = cx.system_dark();
     let p = Palette { t: tok::theme(dark), accent: tok::accent(0, dark), dark };
@@ -557,21 +701,8 @@ pub fn view(s: &Library, cx: &mut Cx<Library>) -> El {
         Tab::Stats => row().grow(1.0).h_full().child(stats_pane(s, &p)),
     };
     let mut root = col().w_full().h_full().fill(p.t.bg);
-    if s.needs_permission && cfg!(target_os = "macos") {
-        root = root.child(
-            row()
-                .key("permission-banner")
-                .w_full()
-                .px(16.0)
-                .py(8.0)
-                .gap(10.0)
-                .center_y()
-                .fill(Color { r: 0.95, g: 0.65, b: 0.15, a: 0.25 })
-                .child(text("Cue needs Accessibility access to read selected text. Turn it on in System Settings › Privacy & Security › Accessibility.").font(type_::LABEL).color(p.t.text).grow(1.0))
-                .child(chip(&p, "permission-ask", "Ask again", false).on_press(|s: &mut Library| {
-                    s.needs_permission = !crate::capture::is_trusted(true);
-                })),
-        );
+    if s.needs_permission {
+        root = root.child(permission_banner(s, &p));
     }
     root = root.child(row().grow(1.0).min_h(0.0).w_full().child(sidebar(s, &p)).child(el().w(1.0).h_full().fill(p.t.separator)).child(main));
     if let Some(n) = &s.notice {
