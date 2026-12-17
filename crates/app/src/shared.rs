@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use cue_core::Store;
-use rune::{Tray, TrayIcon, TrayItem};
+use rune::{Tray, TrayIcon};
 
 pub type Db = Arc<Mutex<Store>>;
 pub type TraySlot = Arc<Mutex<Option<Tray>>>;
@@ -45,16 +45,6 @@ pub fn flash_tray(tray: &TraySlot, text: &'static str) {
             t.set_title("");
         }
     });
-}
-
-pub fn tray_menu() -> Vec<TrayItem> {
-    vec![
-        TrayItem::action("find", "Find a prompt  ⌃⌥Space"),
-        TrayItem::action("library", "Open library"),
-        TrayItem::action("capture", "Save selection  ⇧⇧"),
-        TrayItem::Separator,
-        TrayItem::action("quit", "Quit Cue"),
-    ]
 }
 
 /// A small speech-bubble glyph drawn in code, as a template image so macOS tints it.
@@ -117,5 +107,52 @@ impl Icons {
             .center()
             .fill(fill)
             .child(text(letter).font(rune::TextStyle::new(size * 0.5, 600.0).lh(size * 0.6)).color(Color::WHITE))
+    }
+}
+
+/// Fill-in blanks being answered before a prompt is pasted or copied.
+pub struct Fill {
+    pub id: i64,
+    pub title: String,
+    pub body: String,
+    pub names: Vec<String>,
+    pub edits: Vec<rune::TextEdit>,
+}
+
+impl Fill {
+    /// None when the prompt has no blanks. The first field takes the keyboard.
+    pub fn start(p: &cue_core::Prompt) -> Option<Fill> {
+        let names = cue_core::blanks(&p.body);
+        if names.is_empty() {
+            return None;
+        }
+        let mut edits: Vec<rune::TextEdit> = names.iter().map(|_| rune::TextEdit::new("")).collect();
+        edits[0].focused = true;
+        Some(Fill { id: p.id, title: p.title.clone(), body: p.body.clone(), names, edits })
+    }
+
+    /// Which field has the keyboard, if any.
+    pub fn focused(&self) -> Option<usize> {
+        self.edits.iter().position(|e| e.focused)
+    }
+
+    /// Move the keyboard to field `i`.
+    pub fn focus(&mut self, i: usize) {
+        for (j, e) in self.edits.iter_mut().enumerate() {
+            e.focused = i == j;
+        }
+    }
+
+    /// The prompt with each blank swapped for what was typed. Empty answers leave the blank as
+    /// written, so nothing silently disappears.
+    pub fn text(&self) -> String {
+        let values: Vec<(String, String)> = self
+            .names
+            .iter()
+            .zip(&self.edits)
+            .filter(|(_, e)| !e.text.trim().is_empty())
+            .map(|(n, e)| (n.clone(), e.text.clone()))
+            .collect();
+        cue_core::fill_blanks(&self.body, &values)
     }
 }

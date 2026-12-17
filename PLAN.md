@@ -48,7 +48,9 @@ through its `AppHandle::update`.
 - `tags` + `prompt_tags`: many-to-many, tags normalised to lowercase-with-dashes
 - `app_icons`: one RGBA icon per bundle id, for the library and quick find
 - `uses`: one row per copy/paste (prompt_id, used_at, kind) for stats over time
-- Schema version in `PRAGMA user_version`, migrations in `Store::migrate`
+- `prompt_versions`: the wording before each edit (prompt_id, title, body, saved_at), newest 50 kept
+- `settings`: key/value (`double_shift`, `capture_shortcut`, `find_shortcut`; an empty shortcut means none)
+- Schema version in `PRAGMA user_version` (now 3), migrations in `Store::migrate`
 
 Saving the same text twice doesn't make a duplicate; it says "Already saved".
 
@@ -69,6 +71,21 @@ tiebreak. ↑↓ to move, Enter copies and pastes into the app you were in, ⌘E
 closes. Clicking away closes it.
 
 **Stats.** Every copy/paste is counted per prompt and per day.
+
+**Fill-in blanks.** `{{name}}` in a prompt is a blank (`cue_core::blanks`, `fill_blanks`). Picking such a
+prompt in quick find swaps the results for one field per blank and a live preview; Enter on the last
+field pastes the filled text. The library's Copy shows the same fields in a card. Empty answers leave the
+blank as written.
+
+**Settings.** A third library tab. Shortcuts are registered at runtime once the app is running
+(`AppHandle::register_shortcut` / `register_double_press`), so they can change without a restart;
+`rune_kit::ShortcutRecorder` edits them and a refused chord keeps the old one. Open at login uses
+`rune::set_login_item` (SMAppService); it needs Cue.app, so a bare binary shows why it's unavailable.
+The menu-bar menu shows the current keys.
+
+**Import/export.** `Store::export_json` / `import_json` (`crates/core/src/export.rs`): every prompt with
+tags, counts, pin and versions. Import skips prompts whose text is already saved. Use history rows and
+app icons aren't exported.
 
 ## Permissions (macOS)
 
@@ -98,5 +115,7 @@ closes. Clicking away closes it.
 3. ⏳ macOS capture and paste (written, needs a first run on a Mac).
 4. ✅ App bundle with stable local signing, guided Accessibility setup, source app and icon per
    prompt with a "Saved from" filter (Mac parts need a first run on a Mac).
-5. Next: settings (choose shortcuts with `rune_kit::ShortcutRecorder`, launch at login), import/export JSON,
-   `{{placeholders}}` in prompts filled at paste time, Spotlight indexing via `rune::spotlight_index`.
+5. ✅ Settings (shortcuts with `rune_kit::ShortcutRecorder`, double-Shift on/off, open at login),
+   import/export JSON, `{{blanks}}` filled at paste time, edit history with restore (Mac parts need a
+   first run on a Mac).
+6. Next ideas: Spotlight indexing via `rune::spotlight_index`, iCloud or folder sync.

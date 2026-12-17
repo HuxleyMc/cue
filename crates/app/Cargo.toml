@@ -7,5 +7,8 @@ license.workspace = true
 
 [dependencies]
 cue-core = { path = "../core" }
-rune.workspace = true
+# native-file-dialog: the Open and Save panels for import and export.
+rune = { workspace = true, features = ["native-file-dialog"] }
+# ShortcutRecorder for the settings tab.
+rune-kit.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

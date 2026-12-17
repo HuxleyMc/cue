@@ -1,11 +1,12 @@
 //! The library window: browse by tag, search, sort, edit, copy, and see usage stats.
 
-use cue_core::{AddOutcome, AppCount, ListQuery, NewPrompt, Prompt, SortBy, Stats, TagCount, UseKind, now_millis};
-use rune::{AppHandle, Color, Cx, El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input};
+use cue_core::{AddOutcome, AppCount, ListQuery, NewPrompt, Prompt, SortBy, Stats, TagCount, UseKind, Version, now_millis};
+use rune::{AppHandle, Color, Cx, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input};
 
 use crate::capture::{CaptureError, Captured};
 use crate::quick::Quick;
-use crate::shared::{Db, Icons, TraySlot, flash_tray, local_offset_secs, lock};
+use crate::settings::{Settings, settings_pane};
+use crate::shared::{Db, Fill, Icons, TraySlot, flash_tray, local_offset_secs, lock};
 use crate::style::{Kind, Look, button, card, empty_state, field, hairline, overline, segment, segmented, tag_chip, ty, vline};
 
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub enum Tab {
     Prompts,
     Stats,
+    Settings,
 }
 
 pub struct Library {
@@ -46,10 +48,17 @@ pub struct Library {
     pub bundled: bool,
     /// A thread is waiting for Accessibility to be turned on.
     pub watching: Arc<AtomicBool>,
+    pub settings: Settings,
+    /// Answering the selected prompt's blanks before copying it.
+    pub fill: Option<Fill>,
+    /// Earlier wordings of the selected prompt, newest first.
+    pub versions: Vec<Version>,
+    pub history_open: bool,
 }
 
 impl Library {
     pub fn new(db: Db, me: AppHandle<Library>, quick: AppHandle<Quick>, tray: TraySlot) -> Self {
+        let settings = Settings::load(&lock(&db));
         let mut l = Library {
             db,
             me,
@@ -75,6 +84,10 @@ impl Library {
             needs_permission: !crate::capture::is_trusted(false),
             bundled: crate::capture::running_from_bundle(),
             watching: Arc::new(AtomicBool::new(false)),
+            settings,
+            fill: None,
+            versions: Vec::new(),
+            history_open: false,
         };
         l.reload();
         l.select_first();
@@ -119,6 +132,9 @@ impl Library {
         self.title_edit = TextEdit::new(p.title.clone());
         self.body_edit = TextEdit::new(p.body.clone());
         self.tags_edit = TextEdit::new(p.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" "));
+        self.fill = None;
+        self.history_open = false;
+        self.versions = lock(&self.db).versions(id).unwrap_or_default();
     }
 
     fn selected_prompt(&self) -> Option<&Prompt> {
@@ -127,6 +143,9 @@ impl Library {
 
     fn start_draft(&mut self) {
         self.selected = None;
+        self.fill = None;
+        self.history_open = false;
+        self.versions.clear();
         self.drafting = true;
         self.title_edit = TextEdit::new("");
         self.body_edit = TextEdit::new("");
@@ -170,13 +189,41 @@ impl Library {
         }
     }
 
+    /// Copy the selected prompt. One with blanks asks for them first.
     fn copy_selected(&mut self, tx: &mut Tx) {
         let Some(p) = self.selected_prompt() else { return };
+        if let Some(fill) = Fill::start(p) {
+            self.history_open = false;
+            self.fill = Some(fill);
+            return;
+        }
         let (id, body) = (p.id, p.body.clone());
+        self.copy_text(id, body, tx);
+    }
+
+    fn copy_filled(&mut self, tx: &mut Tx) {
+        let Some(fill) = self.fill.take() else { return };
+        self.copy_text(fill.id, fill.text(), tx);
+    }
+
+    fn copy_text(&mut self, id: i64, body: String, tx: &mut Tx) {
         tx.copy(body);
         let _ = lock(&self.db).record_use(id, UseKind::Copy, now_millis());
         self.notice = Some("Copied to the clipboard.".into());
         self.reload();
+        self.quick.update(|q, _| q.reload());
+    }
+
+    /// Put an earlier wording back. What's there now becomes an earlier version itself.
+    fn restore(&mut self, version_id: i64) {
+        let Some(id) = self.selected else { return };
+        if let Err(err) = lock(&self.db).restore_version(id, version_id, now_millis()) {
+            self.notice = Some(format!("Couldn't restore that version: {err}."));
+            return;
+        }
+        self.notice = Some("Restored the earlier version. The wording it replaced is in History.".into());
+        self.reload();
+        self.select(id);
         self.quick.update(|q, _| q.reload());
     }
 
@@ -335,6 +382,10 @@ fn sidebar(s: &Library, l: &Look) -> El {
                 segment(l, "tab-stats", "Stats", s.tab == Tab::Stats).on_press(|s: &mut Library| {
                     s.tab = Tab::Stats;
                     s.reload();
+                }),
+                segment(l, "tab-settings", "Settings", s.tab == Tab::Settings).on_press(|s: &mut Library| {
+                    s.tab = Tab::Settings;
+                    s.refresh_login();
                 }),
             ],
         )
@@ -543,7 +594,7 @@ fn editor(s: &Library, l: &Look) -> El {
             info.push(format!("last {}", ago(now_millis() - t)));
         }
         info.push(format!("saved {}", ago(now_millis() - prompt.created_at)));
-        meta = meta.child(text(info.join(" · ")).font(ty::SMALL).color(l.text_muted).max_lines(1));
+        meta = meta.child(text(info.join(" · ")).font(ty::SMALL).color(l.text_muted).max_lines(1).grow(1.0).min_w(0.0));
     } else {
         meta = meta.child(text("New prompt").font(ty::SMALL).color(l.text_muted));
     }
@@ -554,6 +605,13 @@ fn editor(s: &Library, l: &Look) -> El {
         actions = actions
             .child(button(l, "copy", "Copy", Kind::Primary).on_press(|s: &mut Library, tx: &mut Tx| s.copy_selected(tx)))
             .child(button(l, "pin", if prompt.pinned { "Unpin" } else { "Pin" }, Kind::Secondary).on_press(|s: &mut Library| s.toggle_pin()));
+        if !s.versions.is_empty() {
+            let label = if s.history_open { "Hide history".to_string() } else { format!("History ({})", s.versions.len()) };
+            actions = actions.child(button(l, "history", label, Kind::Secondary).on_press(|s: &mut Library| {
+                s.history_open = !s.history_open;
+                s.fill = None;
+            }));
+        }
     }
     actions = actions.child(spacer());
     if dirty {
@@ -575,8 +633,99 @@ fn editor(s: &Library, l: &Look) -> El {
         .child(col().gap(6.0).child(title).child(meta))
         .child(actions)
         .child(hairline(l))
-        .child(field(l, body).grow(1.0).min_h(0.0).items_start())
+        .child(if let Some(fill) = &s.fill {
+            fill_card(l, fill)
+        } else if s.history_open {
+            history(s, l)
+        } else {
+            field(l, body).grow(1.0).min_h(0.0).items_start()
+        })
         .child(col().gap(6.0).child(overline(l, "Tags")).child(field(l, tags)))
+}
+
+/// Keys in a blank's field: Enter moves on and copies after the last, Tab moves, Esc cancels.
+fn fill_key(s: &mut Library, i: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some(fill) = s.fill.as_mut() else { return false };
+    let n = fill.edits.len();
+    match ev.key {
+        Key::Enter if i + 1 < n && !ev.mods.cmd => fill.focus(i + 1),
+        Key::Enter => s.copy_filled(tx),
+        Key::Tab if ev.mods.shift => fill.focus((i + n - 1) % n),
+        Key::Tab => fill.focus((i + 1) % n),
+        Key::Escape => s.fill = None,
+        _ => return false,
+    }
+    true
+}
+
+/// The selected prompt's blanks, asked for before it's copied.
+fn fill_card(l: &Look, fill: &Fill) -> El {
+    let mut c = card(l).key("fill").w_full().padding(16.0).gap(12.0).child(
+        col()
+            .w_full()
+            .gap(2.0)
+            .child(text("Fill in the blanks").font(ty::STRONG).color(l.text))
+            .child(text("Cue puts your answers into the prompt before copying it. Leave one empty to keep it as written.").font(ty::MUTED).color(l.text_muted).w_full().max_lines(3)),
+    );
+    for (i, (name, edit)) in fill.names.iter().zip(&fill.edits).enumerate() {
+        let input = text_input(edit, ty::BODY)
+            .key(format!("blank-{i}"))
+            .label(name.clone())
+            .single_line()
+            .w_full()
+            .color(l.text)
+            .placeholder(format!("Type {name}"), l.text_faint)
+            .on_edit(move |s: &mut Library| &mut s.fill.as_mut().expect("fill is open").edits[i])
+            .on_input_key(move |s: &mut Library, ev: &KeyEvent, tx: &mut Tx| fill_key(s, i, ev, tx));
+        c = c.child(
+            row()
+                .gap(12.0)
+                .center_y()
+                .child(text(name.clone()).font(ty::STRONG).color(if edit.focused { l.text } else { l.text_muted }).w(120.0).max_lines(1))
+                .child(field(l, input).grow(1.0)),
+        );
+    }
+    c.child(col().w_full().padding(12.0).radius(8.0).fill(l.muted).child(text(fill.text()).font(ty::MUTED).color(l.text_muted).max_lines(6).w_full()))
+        .child(
+            row()
+                .gap(6.0)
+                .child(spacer())
+                .child(button(l, "fill-cancel", "Cancel", Kind::Secondary).on_press(|s: &mut Library| s.fill = None))
+                .child(button(l, "fill-copy", "Copy filled", Kind::Primary).on_press(|s: &mut Library, tx: &mut Tx| s.copy_filled(tx))),
+        )
+}
+
+/// Earlier wordings of the selected prompt, newest first, each with Restore.
+fn history(s: &Library, l: &Look) -> El {
+    let mut list = col().key("history-list").w_full().gap(8.0);
+    let now = now_millis();
+    for v in &s.versions {
+        let id = v.id;
+        list = list.child(
+            card(l)
+                .key(format!("version-{id}"))
+                .w_full()
+                .padding(14.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(text(format!("Saved {}", ago(now - v.saved_at))).font(ty::SMALL).color(l.text_muted))
+                        .child(spacer())
+                        .child(button(l, format!("restore-{id}"), "Restore", Kind::Secondary).on_press(move |s: &mut Library| s.restore(id))),
+                )
+                .child(text(v.body.clone()).font(ty::BODY).color(l.text).max_lines(6).w_full()),
+        );
+    }
+    col()
+        .key("history")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        .child(text("Earlier versions, newest first. Restoring one keeps what's there now as a version too.").font(ty::MUTED).color(l.text_muted).w_full().max_lines(3))
+        .child(list.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
 fn stat_card(l: &Look, key: &str, value: String, label: &str) -> El {
@@ -747,6 +896,7 @@ pub fn view(s: &Library, cx: &mut Cx<Library>) -> El {
     let main = match s.tab {
         Tab::Prompts => row().grow(1.0).min_w(0.0).h_full().child(list_pane(s, &l)).child(vline(&l)).child(editor(s, &l)),
         Tab::Stats => row().grow(1.0).min_w(0.0).h_full().child(stats_pane(s, &l)),
+        Tab::Settings => row().grow(1.0).min_w(0.0).h_full().child(settings_pane(s, &l)),
     };
     let mut root = col().w_full().h_full().fill(l.bg);
     // On macOS the content runs under a see-through title bar, so the window buttons sit over

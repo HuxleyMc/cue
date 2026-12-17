@@ -126,6 +126,59 @@ impl UseKind {
     }
 }
 
+/// The fill-in blanks in a prompt, in the order they first appear: `{{language}}` gives
+/// `language`. Names are trimmed, and a name that repeats is listed once. Braces that hold
+/// nothing, or run across lines, aren't blanks.
+pub fn blanks(body: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (_, name) in blank_spans(body) {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
+/// `body` with every blank swapped for its value. Blanks without a value stay as written.
+pub fn fill_blanks(body: &str, values: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut last = 0;
+    for (range, name) in blank_spans(body) {
+        if let Some((_, v)) = values.iter().find(|(n, _)| n == name) {
+            out.push_str(&body[last..range.start]);
+            out.push_str(v);
+            last = range.end;
+        }
+    }
+    out.push_str(&body[last..]);
+    out
+}
+
+/// Each `{{ name }}` with its byte range and trimmed name.
+fn blank_spans(body: &str) -> Vec<(std::ops::Range<usize>, &str)> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    while let Some(mut open) = body[at..].find("{{").map(|i| at + i) {
+        // `{{{x}}}`: the blank is the innermost pair, so the extra braces stay as text.
+        while body[open + 2..].starts_with('{') {
+            open += 1;
+        }
+        let Some(close) = body[open + 2..].find("}}").map(|i| open + 2 + i) else { break };
+        let inner = &body[open + 2..close];
+        // A stray `{{` before the real one: start again at the later `{{`.
+        if let Some(again) = inner.rfind("{{") {
+            at = open + 2 + again;
+            continue;
+        }
+        let name = inner.trim();
+        if !name.is_empty() && !inner.contains('\n') {
+            spans.push((open..close + 2, name));
+        }
+        at = close + 2;
+    }
+    spans
+}
+
 /// First non-empty line of `body`, trimmed and cut to 60 characters.
 pub fn derive_title(body: &str) -> String {
     const MAX: usize = 60;
@@ -212,5 +265,19 @@ mod tests {
         assert_eq!(normalize_tag("  #Code Review "), Some("code-review".into()));
         assert_eq!(normalize_tag(" # "), None);
         assert_eq!(normalize_tags(["b", "A", "a", ""]), vec!["a".to_string(), "b".into()]);
+    }
+
+    #[test]
+    fn blanks_are_found_once_in_order() {
+        assert_eq!(blanks("Review this {{language}} code for {{ focus }}. Use {{language}}."), vec!["language".to_string(), "focus".into()]);
+        assert!(blanks("No blanks, {{ }} or {{two\nlines}} or {single}").is_empty());
+        assert_eq!(blanks("{{{x}}}"), vec!["x".to_string()]);
+    }
+
+    #[test]
+    fn blanks_are_filled() {
+        let values = vec![("language".to_string(), "Rust".to_string())];
+        assert_eq!(fill_blanks("Review {{language}} and {{ language }}, not {{other}}.", &values), "Review Rust and Rust, not {{other}}.");
+        assert_eq!(fill_blanks("{{{x}}}", &[("x".into(), "1".into())]), "{1}");
     }
 }

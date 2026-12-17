@@ -8,6 +8,9 @@
 //!
 //! Version 2 adds `prompts.source_bundle` and `app_icons`: one small icon per source app,
 //! saved at capture time so the library can show where each prompt came from.
+//!
+//! Version 3 adds `prompt_versions` (the wording a prompt had before each change, newest 50
+//! kept) and `settings` (small key/value preferences such as shortcuts).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -16,7 +19,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{AppIcon, Millis, NewPrompt, Prompt, SortBy, UseKind, derive_title, normalize_tags};
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
+
+/// Earlier versions kept per prompt; older ones are dropped.
+pub const MAX_VERSIONS: usize = 50;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -114,8 +120,18 @@ pub struct Stats {
     pub daily: Vec<DailyUses>,
 }
 
+/// The wording a prompt had before a change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub id: i64,
+    pub title: String,
+    pub body: String,
+    /// When this wording was last saved, before it was replaced.
+    pub saved_at: Millis,
+}
+
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 /// `~/Library/Application Support/Cue/prompts.db` on macOS, the XDG data dir on Linux,
@@ -202,6 +218,24 @@ impl Store {
                  COMMIT;",
             )?;
         }
+        if version < 3 {
+            self.conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE prompt_versions (
+                     id        INTEGER PRIMARY KEY,
+                     prompt_id INTEGER NOT NULL REFERENCES prompts(id) ON DELETE CASCADE,
+                     title     TEXT NOT NULL,
+                     body      TEXT NOT NULL,
+                     saved_at  INTEGER NOT NULL
+                 );
+                 CREATE INDEX prompt_versions_prompt ON prompt_versions(prompt_id, saved_at);
+                 CREATE TABLE settings (
+                     key   TEXT PRIMARY KEY,
+                     value TEXT NOT NULL
+                 );
+                 COMMIT;",
+            )?;
+        }
         self.conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(())
     }
@@ -239,17 +273,70 @@ impl Store {
         Ok(p)
     }
 
+    /// Change a prompt's title and body. When either changes, the wording it had before is kept
+    /// as an earlier version (see [`Store::versions`]).
     pub fn update(&mut self, id: i64, title: &str, body: &str, now: Millis) -> Result<()> {
         let body = body.trim();
         if body.is_empty() {
             return Err(StoreError::EmptyPrompt);
         }
         let title = if title.trim().is_empty() { derive_title(body) } else { title.trim().to_owned() };
-        let n = self.conn.execute(
-            "UPDATE prompts SET title = ?2, body = ?3, updated_at = ?4 WHERE id = ?1",
-            params![id, title, body, now],
+        let tx = self.conn.transaction()?;
+        let (old_title, old_body): (String, String) = tx
+            .query_row("SELECT title, body FROM prompts WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .ok_or(StoreError::NotFound(id))?;
+        if old_title == title && old_body == body {
+            return Ok(());
+        }
+        let updated_at: Millis = tx.query_row("SELECT updated_at FROM prompts WHERE id = ?1", [id], |r| r.get(0))?;
+        tx.execute(
+            "INSERT INTO prompt_versions (prompt_id, title, body, saved_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, old_title, old_body, updated_at],
         )?;
-        if n == 0 { Err(StoreError::NotFound(id)) } else { Ok(()) }
+        tx.execute(
+            "DELETE FROM prompt_versions WHERE prompt_id = ?1 AND id NOT IN
+               (SELECT id FROM prompt_versions WHERE prompt_id = ?1 ORDER BY saved_at DESC, id DESC LIMIT ?2)",
+            params![id, MAX_VERSIONS as i64],
+        )?;
+        tx.execute("UPDATE prompts SET title = ?2, body = ?3, updated_at = ?4 WHERE id = ?1", params![id, title, body, now])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Earlier versions of a prompt, newest first.
+    pub fn versions(&self, id: i64) -> Result<Vec<Version>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, body, saved_at FROM prompt_versions WHERE prompt_id = ?1 ORDER BY saved_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([id], |r| Ok(Version { id: r.get(0)?, title: r.get(1)?, body: r.get(2)?, saved_at: r.get(3)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Put an earlier version back. The wording it replaces is kept as a version too, so a
+    /// restore can be undone the same way.
+    pub fn restore_version(&mut self, id: i64, version_id: i64, now: Millis) -> Result<()> {
+        let (title, body): (String, String) = self
+            .conn
+            .query_row("SELECT title, body FROM prompt_versions WHERE id = ?1 AND prompt_id = ?2", params![version_id, id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?
+            .ok_or(StoreError::NotFound(version_id))?;
+        self.update(id, &title, &body, now)
+    }
+
+    /// A saved preference, if set.
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_setting(&mut self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     pub fn set_tags<S: AsRef<str>>(&mut self, id: i64, tags: &[S]) -> Result<()> {
@@ -442,11 +529,11 @@ fn row_to_prompt(r: &rusqlite::Row<'_>) -> rusqlite::Result<Prompt> {
     })
 }
 
-fn clean(s: Option<String>) -> Option<String> {
+pub(crate) fn clean(s: Option<String>) -> Option<String> {
     s.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
-fn write_tags(tx: &rusqlite::Transaction<'_>, id: i64, tags: &[String]) -> Result<()> {
+pub(crate) fn write_tags(tx: &rusqlite::Transaction<'_>, id: i64, tags: &[String]) -> Result<()> {
     for tag in tags {
         tx.execute("INSERT OR IGNORE INTO tags (name) VALUES (?1)", [tag])?;
         tx.execute(
@@ -626,5 +713,36 @@ mod tests {
         let s = Store::open(&path).unwrap();
         assert_eq!(s.all().unwrap()[0].tags, vec!["t"]);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn edits_keep_earlier_versions_and_restore_them() {
+        let mut s = Store::open_in_memory().unwrap();
+        let id = s.add(NewPrompt::from_text("First wording"), 1_000).unwrap().id();
+        s.update(id, "", "First wording", 1_500).unwrap();
+        assert!(s.versions(id).unwrap().is_empty(), "no change, no version");
+        s.update(id, "", "Second wording", 2_000).unwrap();
+        s.update(id, "Custom", "Third wording", 3_000).unwrap();
+        let v = s.versions(id).unwrap();
+        assert_eq!(v.iter().map(|v| v.body.as_str()).collect::<Vec<_>>(), ["Second wording", "First wording"]);
+        assert_eq!(v[1].saved_at, 1_000);
+        s.restore_version(id, v[1].id, 4_000).unwrap();
+        assert_eq!(s.get(id).unwrap().body, "First wording");
+        assert_eq!(s.versions(id).unwrap()[0].body, "Third wording");
+        for i in 0..60 {
+            s.update(id, "", &format!("Wording {i}"), 5_000 + i).unwrap();
+        }
+        assert_eq!(s.versions(id).unwrap().len(), MAX_VERSIONS);
+        s.delete(id).unwrap();
+        assert!(s.versions(id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn settings_are_kept() {
+        let mut s = Store::open_in_memory().unwrap();
+        assert_eq!(s.setting("find_shortcut").unwrap(), None);
+        s.set_setting("find_shortcut", "ctrl+alt+space").unwrap();
+        s.set_setting("find_shortcut", "cmd+shift+p").unwrap();
+        assert_eq!(s.setting("find_shortcut").unwrap().as_deref(), Some("cmd+shift+p"));
     }
 }

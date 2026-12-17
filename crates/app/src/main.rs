@@ -11,12 +11,13 @@ mod capture;
 mod demo;
 mod library;
 mod quick;
+mod settings;
 mod shared;
 mod style;
 
 use std::sync::{Arc, Mutex};
 
-use rune::{AnyWindowSpec, App, AppSpec, ShortcutModifier, Tray, TrayEvent, TraySpec, WindowOptions, WindowSpec};
+use rune::{AnyWindowSpec, App, AppSpec, Tray, TrayEvent, TraySpec, WindowOptions, WindowSpec};
 
 use library::{Library, Tab};
 use quick::Quick;
@@ -39,6 +40,31 @@ fn demo_quick(s: &mut Quick) {
 
 const LIBRARY_SCENES: &[(&str, fn(&mut Library))] = &[
     ("demo", demo_library),
+    ("settings", |s| {
+        demo_library(s);
+        s.tab = Tab::Settings;
+        s.settings.login = rune::LoginItemStatus::Disabled;
+    }),
+    ("history", |s| {
+        demo_library(s);
+        if let Some(id) = s.prompts.iter().find(|p| p.body.starts_with("Review this diff")).map(|p| p.id) {
+            s.select(id);
+        }
+        s.history_open = true;
+    }),
+    ("fill", |s| {
+        demo_library(s);
+        s.search = rune::TextEdit::new("rewrite");
+        s.reload();
+        if let Some(p) = s.prompts.first().cloned() {
+            s.select(p.id);
+            s.fill = shared::Fill::start(&p);
+            if let Some(f) = s.fill.as_mut() {
+                f.edits[0] = rune::TextEdit::new("Kotlin");
+                f.focus(1);
+            }
+        }
+    }),
     ("stats", |s| {
         demo_library(s);
         s.tab = Tab::Stats;
@@ -85,6 +111,18 @@ const QUICK_SCENES: &[(&str, fn(&mut Quick))] = &[
         s.query.focused = true;
         s.reload();
     }),
+    ("fill", |s| {
+        demo_quick(s);
+        s.query = rune::TextEdit::new("rewrite");
+        s.reload();
+        let p = s.all[s.results[0]].clone();
+        s.fill = shared::Fill::start(&p);
+        if let Some(f) = s.fill.as_mut() {
+            f.edits[0] = rune::TextEdit::new("Kotlin");
+            f.focus(1);
+        }
+        s.query.focused = false;
+    }),
 ];
 
 fn is_headless() -> bool {
@@ -115,7 +153,7 @@ fn main() {
 
         if !headless {
             let (lib_cb, quick_cb) = (lib_h.clone(), quick_h.clone());
-            let spec = TraySpec::new("dev.cue.app", "Cue", shared::tray_icon()).tooltip("Cue").menu(shared::tray_menu());
+            let spec = TraySpec::new("dev.cue.app", "Cue", shared::tray_icon()).tooltip("Cue").menu(settings::tray_menu(&settings::Settings::load(&shared::lock(&db))));
             match Tray::new(spec, move |event| match event {
                 TrayEvent::Menu(id) => match id.as_str() {
                     "find" => quick_cb.update(quick::open),
@@ -142,16 +180,17 @@ fn main() {
                     }
                     lib
                 }
-            })
-            .global_double_press(ShortcutModifier::Shift, library::on_capture)
-            .global_shortcut("ctrl+alt+s", library::on_capture);
+            });
+        // Shortcuts come from Settings, so they're registered once Cue is running.
+        if !headless {
+            lib_h.update(|l, _| l.register_shortcuts());
+        }
 
         let quick = quick
             .init({
                 let (db, me, lib) = (db.clone(), quick_h.clone(), lib_h.clone());
                 move || Quick::new(db, me, lib)
             })
-            .global_shortcut("ctrl+alt+space", quick::open)
             .on_focus(|_, focused, tx| {
                 if !focused {
                     tx.close_window();

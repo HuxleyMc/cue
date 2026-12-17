@@ -3,6 +3,8 @@
 use cue_core::{AppIcon, NewPrompt, Store, UseKind};
 
 const DAY: i64 = 86_400_000;
+const FIRST: &str = "Review this diff like a senior Android engineer.";
+const SECOND: &str = "Review this diff like a senior Android engineer. Flag lifecycle leaks and main-thread IO.";
 
 pub fn seed(store: &mut Store) {
     let now = cue_core::now_millis();
@@ -20,18 +22,20 @@ pub fn seed(store: &mut Store) {
         }
     }
     let bundle_of = |app: &str| apps.iter().find(|a| a.0 == app).map(|a| a.1.to_owned());
-    let samples: [(&str, &[&str], Option<&str>, u32); 6] = [
+    let samples: [(&str, &[&str], Option<&str>, u32); 7] = [
         ("Review this diff like a senior Android engineer. Flag lifecycle leaks, main-thread IO and missing null checks. Be blunt.", &["android", "review"], Some("Android Studio"), 14),
         ("Write a commit message for these changes. Imperative mood, 50 character subject, body explains why.", &["git"], Some("Terminal"), 9),
         ("Explain this stack trace and the most likely root cause, then give the smallest fix.", &["debug"], Some("Android Studio"), 6),
         ("Turn these notes into a short agenda for the body corporate meeting, with owners for each item.", &["committee"], Some("Notes"), 2),
         ("You are a Rust reviewer. Point out needless clones, unwraps on IO and blocking calls in async code.", &["rust", "review"], Some("Zed"), 4),
         ("Summarise this thread in three bullets and list any decisions that still need an owner.", &[], Some("Slack"), 0),
+        ("Rewrite this function in {{language}}. Keep the behaviour the same and explain anything a {{audience}} might trip on.", &["refactor"], Some("Zed"), 3),
     ];
     for (i, (body, tags, app, uses)) in samples.iter().enumerate() {
         let created = now - (20 - i as i64 * 3) * DAY;
         let new = NewPrompt {
-            body: body.to_string(),
+            // The first prompt starts shorter and is reworded below, to show earlier versions.
+            body: if i == 0 { FIRST.to_string() } else { body.to_string() },
             tags: tags.iter().map(|t| t.to_string()).collect(),
             source_app: app.map(str::to_owned),
             source_bundle: app.and_then(bundle_of),
@@ -41,6 +45,11 @@ pub fn seed(store: &mut Store) {
         for u in 0..*uses {
             let at = now - (u as i64 % 12) * DAY - (u as i64 * 3_600_000);
             store.record_use(id, if u % 2 == 0 { UseKind::Paste } else { UseKind::Copy }, at).expect("demo use");
+        }
+        if i == 0 {
+            let title = store.get(id).expect("demo prompt").title;
+            store.update(id, &title, SECOND, created + 2 * DAY).expect("demo edit");
+            store.update(id, &title, body, created + 6 * DAY).expect("demo edit");
         }
     }
 }

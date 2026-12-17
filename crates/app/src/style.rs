@@ -258,3 +258,21 @@ pub fn empty_state(l: &Look, key: &str, glyph: &str, headline: &str, detail: &st
     }
     c
 }
+
+/// An on/off switch, 34 by 20.
+pub fn switch(l: &Look, key: impl Into<String>, label: &str, on: bool) -> El {
+    let knob = rune::el().size(16.0, 16.0).radius(8.0).fill(Color::WHITE).shadow(1.0, 2.0, l.shadow.alpha(0.3));
+    let off_fill = if l.dark { oklcha(1.0, 0.0, 0.0, 0.16) } else { oklcha(0.2, 0.01, 270.0, 0.16) };
+    let track = row()
+        .key(key.into())
+        .role("switch")
+        .label(format!("{label}, {}", if on { "on" } else { "off" }))
+        .focusable(true)
+        .w(34.0)
+        .h(20.0)
+        .padding(2.0)
+        .radius(10.0)
+        .center_y()
+        .fill(if on { l.accent } else { off_fill });
+    if on { track.child(rune::spacer()).child(knob) } else { track.child(knob).child(rune::spacer()) }
+}

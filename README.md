@@ -2,13 +2,17 @@
 
 A small Mac menu-bar app for saving and finding prompts, built in Rust with [Rune](https://github.com/anomalyco/rune).
 
-- **Save:** select text in any app and tap Shift twice (or press ⌃⌥S).
-- **Find:** press ⌃⌥Space for a Spotlight-style panel. Type to filter, ↑↓ to move, Enter to paste into the app underneath, ⌘Enter to copy only, Esc to close.
+- **Save:** select text in any app and tap Shift twice (or press ⌃⌥S, or your own keys from Settings).
+- **Find:** press ⌃⌥Space (or your own keys) for a Spotlight-style panel. Type to filter, ↑↓ to move, Enter to paste into the app underneath, ⌘Enter to copy only, Esc to close.
 - **Library:** choose Library from the menu-bar icon for all prompts, with tags, search, sorting, copy, pin and delete.
 - **Saved from:** Cue notes which app each prompt came from, with its icon. Filter by app in the library, or type an app's name in quick find.
 - **Stats:** times used, uses in the last 7 days, a 14-day chart and your top prompts.
+- **Fill-in blanks:** write `{{language}}` (any name in double braces) in a prompt. When you pick it in quick find, Cue asks for each blank, shows the result as you type, then pastes it. Enter moves to the next blank and pastes after the last, Tab and Shift-Tab move, ⌘Enter copies, Esc goes back. Copy in the library asks the same way. A blank you leave empty stays as written.
+- **Edit history:** each time you change a prompt's title or text, Cue keeps the old wording (the last 50). Press **History** in the library to see them and **Restore** one; what was there becomes a version too, so nothing is lost.
+- **Settings:** the third tab in the library. Turn double-tap Shift on or off, pick your own keys for saving the selection and for quick find (click the box, press the keys; Backspace clears, Esc cancels), and turn on **Open at login**. If another app already uses the keys you pick, Cue says so and keeps the old ones.
+- **Import and export:** Settings → **Export…** writes every prompt with its tags, stats and earlier versions to a JSON file. **Import…** adds the prompts from such a file and skips any you already have, so it's safe to run twice. Use it for backups or to move to another Mac.
 
-Prompts live in SQLite at `~/Library/Application Support/Cue/prompts.db`. Set `CUE_DB=/some/path.db` to use another file.
+Prompts, their earlier versions and your settings live in SQLite at `~/Library/Application Support/Cue/prompts.db`. Set `CUE_DB=/some/path.db` to use another file.
 
 See [PLAN.md](PLAN.md) for the design, the risks and what's next.
 
@@ -53,15 +57,39 @@ cargo run -p cue -- --window library --scene demo --snap /tmp/library.png
 cargo run -p cue -- --window quick --scene typed --snap /tmp/quick.png
 ```
 
-Debug builds can render any window and scene to a PNG without opening it. Scenes: `library` has demo, stats, tag, app, empty, permission and terminal; `quick` has demo and typed.
+Debug builds can render any window and scene to a PNG without opening it. Scenes: `library` has demo, settings, history, fill, stats, tag, app, empty, permission and terminal; `quick` has demo, typed and fill.
+
+### Export format
+
+```json
+{
+  "app": "Cue",
+  "format": 1,
+  "exported_at": 1797000000000,
+  "prompts": [
+    {
+      "title": "Review this diff",
+      "body": "Review this diff like a senior Android engineer.",
+      "tags": ["android", "review"],
+      "source_app": "Android Studio",
+      "source_bundle": "com.google.android.studio",
+      "created_at": 1797000000000, "updated_at": 1797000000000, "last_used_at": 1797000000000,
+      "use_count": 14, "pinned": false,
+      "versions": [{ "title": "...", "body": "...", "saved_at": 1797000000000 }]
+    }
+  ]
+}
+```
+
+Times are milliseconds since 1970. Import matches prompts by their exact text.
 
 ## Layout
 
 - `crates/core` (`cue-core`): the prompt model, SQLite store and fuzzy ranking. No UI.
-- `crates/app` (`cue`): the Rune app: library window, quick-find panel, menu-bar icon, global shortcuts.
+- `crates/app` (`cue`): the Rune app: library window, quick-find panel, settings, menu-bar icon, global shortcuts.
 - `scripts/bundle-mac.sh`: builds, signs and installs `Cue.app`.
 - `crates/app/src/capture/macos.rs`: reading the selection (Accessibility, then a ⌘C fallback that restores your clipboard) and pasting.
 
 ## Status
 
-Built and tested on Linux: the core tests pass and every screen renders. The Mac-only parts (reading the selection, the source app and its icon, pasting, the menu-bar icon, global shortcuts, the floating panel, the Accessibility setup and the signing in the bundle script) type-check or dry-run here and are being tried on a Mac now.
+Built and tested on Linux: the core tests pass and every screen renders. The Mac-only parts (reading the selection, the source app and its icon, pasting, the menu-bar icon, global shortcuts and changing them, open at login, the save and open panels for import and export, the floating panel, the Accessibility setup and the signing in the bundle script) type-check or dry-run here and are being tried on a Mac now.
