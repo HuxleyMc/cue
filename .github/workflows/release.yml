@@ -1,0 +1,131 @@
+name: Release
+
+# Push a tag such as v0.1.0 (see scripts/release.sh). The tag must match Cargo.toml's version.
+# Builds a universal Cue.app (Apple Silicon and Intel), publishes it as a GitHub release, and
+# updates the cask in HuxleyMc/homebrew-tap once the repository is public.
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The bundle's build number is the commit count, so fetch the whole history.
+          fetch-depth: 0
+
+      - name: Install the Rust targets
+        # rust-toolchain.toml picks the toolchain; add both Mac targets to it.
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Check the tag matches Cargo.toml
+        id: version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          manifest=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "cue") | .version')
+          if [ "$version" != "$manifest" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $manifest"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build Cue.app
+        env:
+          # Ad-hoc signature: no certificate needed. See "Installing a release" in the README.
+          CUE_SIGN_IDENTITY: "-"
+        run: scripts/bundle-mac.sh --universal
+
+      - name: Check the app
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          app=target/release/bundle/Cue.app
+          archs=$(lipo -archs "$app/Contents/MacOS/cue")
+          echo "Architectures: $archs"
+          case " $archs " in *" arm64 "*) ;; *) echo "::error::No arm64 slice"; exit 1 ;; esac
+          case " $archs " in *" x86_64 "*) ;; *) echo "::error::No x86_64 slice"; exit 1 ;; esac
+          codesign --verify --strict "$app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$VERSION"
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir dist
+          zip="dist/Cue-$VERSION-macos.zip"
+          # ditto keeps the signature and extended attributes intact, unlike zip.
+          ditto -c -k --sequesterRsrc --keepParent target/release/bundle/Cue.app "$zip"
+          (cd dist && shasum -a 256 "$(basename "$zip")" > "$(basename "$zip").sha256")
+          cat dist/*.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cue-macos
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: cue-macos
+          path: dist
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Cue ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
+
+      # Homebrew can't download a private repository's release files, so the cask waits until
+      # the repository is public. Re-run this workflow (or push the next tag) after that.
+      - name: Skip Homebrew while the repository is private
+        if: github.event.repository.private
+        run: echo "::notice::The repository is private, so the Homebrew cask was not updated."
+
+      # Needs HOMEBREW_TAP_TOKEN: a fine-grained token with contents: write on HuxleyMc/homebrew-tap
+      # only (the same token droidtree uses works).
+      - uses: actions/checkout@v4
+        if: ${{ !github.event.repository.private }}
+        with:
+          repository: HuxleyMc/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Update the Homebrew cask
+        if: ${{ !github.event.repository.private }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          sha=$(cut -d' ' -f1 "dist/Cue-$version-macos.zip.sha256")
+          mkdir -p homebrew-tap/Casks
+          sed -e "s/@VERSION@/$version/g" -e "s/@SHA256@/$sha/g" packaging/cue.rb.in > homebrew-tap/Casks/cue.rb
+          if grep -q '@[A-Z0-9_]*@' homebrew-tap/Casks/cue.rb; then
+            echo "::error::A placeholder in the cask was not filled"
+            exit 1
+          fi
+          cd homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/cue.rb
+          if git diff --cached --quiet; then
+            echo "The cask already has Cue $version."
+            exit 0
+          fi
+          git commit -m "cue $version"
+          git push

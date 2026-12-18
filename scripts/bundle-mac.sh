@@ -3,6 +3,7 @@
 #
 #   scripts/bundle-mac.sh            build and sign the app
 #   scripts/bundle-mac.sh --install  also copy it to /Applications and open it
+#   scripts/bundle-mac.sh --universal  one app for Apple Silicon and Intel Macs (releases use this)
 #
 # Signing: macOS ties Cue's Accessibility permission to how the app is signed.
 # An ad-hoc signature changes on every build, so the permission would be lost
@@ -19,10 +20,12 @@ APP_NAME="Cue"
 EXE="cue"
 
 install=false
+universal=false
 for arg in "$@"; do
   case "$arg" in
     --install) install=true ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    --universal) universal=true ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -39,16 +42,28 @@ version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
 version="${version:-0.1.0}"
 build="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
 
-echo "Building $APP_NAME $version ($build)…"
-cargo build --release -p cue
-
 target_dir="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
 target_dir="${target_dir:-$root/target}"
 app="$target_dir/release/bundle/$APP_NAME.app"
 
+if $universal; then
+  echo "Building $APP_NAME $version ($build) for Apple Silicon and Intel…"
+  cargo build --release --locked -p cue --target aarch64-apple-darwin
+  cargo build --release --locked -p cue --target x86_64-apple-darwin
+  binary="$target_dir/release/$EXE-universal"
+  mkdir -p "$target_dir/release"
+  lipo -create -output "$binary" \
+    "$target_dir/aarch64-apple-darwin/release/$EXE" \
+    "$target_dir/x86_64-apple-darwin/release/$EXE"
+else
+  echo "Building $APP_NAME $version ($build)…"
+  cargo build --release -p cue
+  binary="$target_dir/release/$EXE"
+fi
+
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$target_dir/release/$EXE" "$app/Contents/MacOS/$EXE"
+cp "$binary" "$app/Contents/MacOS/$EXE"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
