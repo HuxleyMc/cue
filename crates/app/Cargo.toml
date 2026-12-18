@@ -12,3 +12,5 @@ rune = { workspace = true, features = ["native-file-dialog"] }
 # ShortcutRecorder for the settings tab.
 rune-kit.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Reading GitHub's latest-release answer for update notices.
+serde_json = "1"

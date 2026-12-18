@@ -888,6 +888,57 @@ fn permission_banner(s: &Library, l: &Look) -> El {
         .child(side)
 }
 
+/// A newer Cue is out: how to get it, or skip this version.
+fn update_banner(s: &Library, l: &Look, r: &crate::update::Release) -> El {
+    use crate::update::{BREW_UPGRADE, CURRENT, open_in_browser};
+    let detail = if s.settings.homebrew {
+        format!("You have {CURRENT}. Update in Terminal with {BREW_UPGRADE}")
+    } else {
+        format!("You have {CURRENT}. Download the new version from GitHub and move it to Applications.")
+    };
+    let url = r.url.clone();
+    let main = if s.settings.homebrew {
+        button(l, "update-copy", "Copy command", Kind::Primary).on_press(|s: &mut Library, tx: &mut Tx| {
+            tx.copy(BREW_UPGRADE.to_string());
+            s.notice = Some("Copied. Paste it in Terminal to update Cue.".into());
+        })
+    } else {
+        let url = url.clone();
+        button(l, "update-download", "Download", Kind::Primary).on_press(move |s: &mut Library| {
+            if !open_in_browser(&url) {
+                s.notice = Some("Couldn't open your browser.".into());
+            }
+        })
+    };
+    row()
+        .key("update-banner")
+        .mx(12.0)
+        .mt(12.0)
+        .px(16.0)
+        .py(12.0)
+        .gap(12.0)
+        .radius(12.0)
+        .center_y()
+        .fill(l.accent.alpha(0.10))
+        .border(1.0, l.accent.alpha(0.35))
+        .child(row().size(28.0, 28.0).radius(8.0).center().fill(l.accent).child(text("↑").font(ty::STRONG).color(l.on_accent)))
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(text(format!("Cue {} is out", r.version)).font(ty::STRONG).color(l.text))
+                .child(text(detail).font(ty::MUTED).color(l.text_muted).w_full().max_lines(2)),
+        )
+        .child(button(l, "update-notes", "What's new", Kind::Secondary).on_press(move |s: &mut Library| {
+            if !open_in_browser(&url) {
+                s.notice = Some("Couldn't open your browser.".into());
+            }
+        }))
+        .child(main)
+        .child(button(l, "update-skip", "Skip", Kind::Secondary).on_press(|s: &mut Library| s.skip_update()))
+}
+
 /// Height of the band the macOS window buttons sit in.
 const TITLEBAR_H: f32 = 28.0;
 
@@ -903,13 +954,15 @@ pub fn view(s: &Library, cx: &mut Cx<Library>) -> El {
     // the top-left corner. Keep a draggable band there so nothing hides under them.
     if cx.titlebar_inset() > 0.0 {
         let mut band = row().key("titlebar").w_full().h(TITLEBAR_H).window_drag();
-        if !s.needs_permission {
+        if !s.needs_permission && s.settings.update.is_none() {
             band = band.child(row().w(216.0).h_full().fill(l.sidebar)).child(vline(&l));
         }
         root = root.child(band);
     }
     if s.needs_permission {
         root = root.child(permission_banner(s, &l));
+    } else if let Some(r) = &s.settings.update {
+        root = root.child(update_banner(s, &l, r));
     }
     root = root.child(row().grow(1.0).min_h(0.0).w_full().child(sidebar(s, &l)).child(vline(&l)).child(main));
     if let Some(n) = &s.notice {

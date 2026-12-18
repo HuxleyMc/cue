@@ -2,6 +2,8 @@
 //! Choices are kept in the library database, so they follow an export-free copy of it too.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cue_core::{Store, now_millis};
 use rune::{Color, El, FileDialogOptions, LoginItemStatus, Shortcut, ShortcutError, ShortcutId, ShortcutModifier, TrayItem, Tx, col, row, spacer, text};
@@ -10,12 +12,15 @@ use rune_kit::{Kit, ShortcutRecorder, ShortcutRecorderState, shortcut_error_mess
 use crate::library::{Library, on_capture};
 use crate::shared::lock;
 use crate::style::{Kind, Look, button, card, hairline, switch, ty};
+use crate::update::{self, Check, Release};
 
 pub const DEFAULT_CAPTURE: &str = "ctrl+alt+s";
 pub const DEFAULT_FIND: &str = "ctrl+alt+space";
 const KEY_DOUBLE: &str = "double_shift";
 const KEY_CAPTURE: &str = "capture_shortcut";
 const KEY_FIND: &str = "find_shortcut";
+const KEY_CHECK_UPDATES: &str = "check_updates";
+const KEY_SKIPPED_UPDATE: &str = "skipped_update";
 
 pub struct Settings {
     /// Tap Shift twice to save the selection.
@@ -25,6 +30,16 @@ pub struct Settings {
     /// Keys that open quick find.
     pub find: ShortcutRecorderState,
     pub login: LoginItemStatus,
+    /// Ask GitHub once a day whether a newer Cue is out. Shared with the checking thread.
+    pub check_updates: Arc<AtomicBool>,
+    /// A newer release than this copy, once a check has found one.
+    pub update: Option<Release>,
+    /// The release the user chose to skip, so its banner stays away.
+    pub skipped_update: Option<String>,
+    /// This copy came from the Homebrew cask.
+    pub homebrew: bool,
+    /// What the last check found, for the Settings tab.
+    pub update_status: Option<String>,
     double_id: Option<ShortcutId>,
     capture_id: Option<ShortcutId>,
     find_id: Option<ShortcutId>,
@@ -47,6 +62,11 @@ impl Settings {
             capture: ShortcutRecorderState::new(chord(KEY_CAPTURE, DEFAULT_CAPTURE)),
             find: ShortcutRecorderState::new(chord(KEY_FIND, DEFAULT_FIND)),
             login: LoginItemStatus::Unsupported,
+            check_updates: Arc::new(AtomicBool::new(store.setting(KEY_CHECK_UPDATES).ok().flatten().as_deref() != Some("off"))),
+            update: None,
+            skipped_update: store.setting(KEY_SKIPPED_UPDATE).ok().flatten().filter(|s| !s.is_empty()),
+            homebrew: update::installed_with_homebrew(),
+            update_status: None,
             double_id: None,
             capture_id: None,
             find_id: None,
@@ -59,13 +79,19 @@ impl Settings {
 pub fn tray_menu(s: &Settings) -> Vec<TrayItem> {
     let keys = |sc: Option<&Shortcut>| sc.map(|sc| format!("  {}", sc.keycaps().join(""))).unwrap_or_default();
     let save_keys = if s.double_shift { "  ⇧⇧".to_string() } else { keys(s.capture.shortcut()) };
-    vec![
+    let mut items = Vec::new();
+    if let Some(r) = &s.update {
+        items.push(TrayItem::action("update", format!("Cue {} is available…", r.version)));
+        items.push(TrayItem::Separator);
+    }
+    items.extend([
         TrayItem::action("find", format!("Find a prompt{}", keys(s.find.shortcut()))),
         TrayItem::action("library", "Open library"),
         TrayItem::action("capture", format!("Save selection{save_keys}")),
         TrayItem::Separator,
         TrayItem::action("quit", "Quit Cue"),
-    ]
+    ]);
+    items
 }
 
 /// Register `next` before letting go of the old registration, so a refused chord leaves the
@@ -136,6 +162,79 @@ impl Library {
     pub fn refresh_tray(&self) {
         if let Some(t) = self.tray.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             t.set_menu(tray_menu(&self.settings));
+        }
+    }
+
+    /// Check for a newer Cue a little after launch, then once a day while the switch is on.
+    pub fn start_update_checks(&self) {
+        let (me, on) = (self.me.clone(), self.settings.check_updates.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            loop {
+                if on.load(Ordering::SeqCst) {
+                    let result = update::check();
+                    me.update(move |l, _| l.after_update_check(result, false));
+                }
+                std::thread::sleep(update::EVERY);
+            }
+        });
+    }
+
+    /// The Check now button: check straight away and say what came of it.
+    fn check_updates_now(&mut self) {
+        self.settings.update_status = Some("Checking…".into());
+        let me = self.me.clone();
+        std::thread::spawn(move || {
+            let result = update::check();
+            me.update(move |l, _| l.after_update_check(result, true));
+        });
+    }
+
+    /// `asked` is true when the user pressed Check now, so a skipped release shows again.
+    pub fn after_update_check(&mut self, result: Check, asked: bool) {
+        let when = chrono::Local::now().format("%-I:%M %p");
+        match result {
+            Check::Newer(r) => {
+                self.settings.update_status = Some(format!("Cue {} is out. You have {}.", r.version, update::CURRENT));
+                if asked || self.settings.skipped_update.as_deref() != Some(r.version.as_str()) {
+                    if asked && self.settings.skipped_update.is_some() {
+                        self.settings.skipped_update = None;
+                        self.save_setting(KEY_SKIPPED_UPDATE, "");
+                    }
+                    self.settings.update = Some(r);
+                }
+            }
+            Check::UpToDate => {
+                self.settings.update = None;
+                self.settings.update_status = Some(format!("Checked at {when}: you have the newest version."));
+            }
+            Check::Failed(err) => {
+                self.settings.update_status = Some(if err.is_empty() { format!("Couldn't check at {when}.") } else { format!("Couldn't check at {when}: {err}.") });
+            }
+        }
+        self.refresh_tray();
+    }
+
+    /// Hide the banner for this release; the next one shows again.
+    pub fn skip_update(&mut self) {
+        if let Some(r) = self.settings.update.take() {
+            self.save_setting(KEY_SKIPPED_UPDATE, &r.version);
+            self.settings.skipped_update = Some(r.version);
+            self.notice = Some("Skipped this version. Check for updates in Settings to see it again.".into());
+            self.refresh_tray();
+        }
+    }
+
+    fn toggle_check_updates(&mut self) {
+        let on = !self.settings.check_updates.load(Ordering::SeqCst);
+        self.settings.check_updates.store(on, Ordering::SeqCst);
+        self.save_setting(KEY_CHECK_UPDATES, if on { "on" } else { "off" });
+        if on {
+            self.check_updates_now();
+        } else {
+            self.settings.update = None;
+            self.settings.update_status = None;
+            self.refresh_tray();
         }
     }
 
@@ -386,6 +485,24 @@ pub fn settings_pane(s: &Library, l: &Look) -> El {
         ],
     );
 
+    let checking = s.settings.check_updates.load(Ordering::SeqCst);
+    let how = if s.settings.homebrew { "Installed with Homebrew." } else { "Installed from a download or built from source." };
+    let status = s.settings.update_status.clone().unwrap_or_else(|| format!("You have Cue {}. {how}", update::CURRENT));
+    let updates = section(
+        l,
+        "settings-updates",
+        "Updates",
+        vec![
+            setting_row(
+                l,
+                "Check for updates",
+                "Once a day Cue asks GitHub whether a newer version is out. Nothing about you or your prompts is sent.",
+                switch(l, "check-updates", "Check for updates", checking).on_press(|s: &mut Library| s.toggle_check_updates()),
+            ),
+            setting_row(l, "Check now", &status, button(l, "check-now", "Check now", Kind::Secondary).on_press(|s: &mut Library| s.check_updates_now())),
+        ],
+    );
+
     col()
         .key("settings")
         .grow(1.0)
@@ -403,6 +520,7 @@ pub fn settings_pane(s: &Library, l: &Look) -> El {
                 .child(shortcuts)
                 .child(startup)
                 .child(data)
+                .child(updates)
                 .child(spacer().h(0.0)),
         )
         .scroll(rune::ScrollSpec::default())

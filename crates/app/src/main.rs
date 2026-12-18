@@ -14,6 +14,7 @@ mod quick;
 mod settings;
 mod shared;
 mod style;
+mod update;
 
 use std::sync::{Arc, Mutex};
 
@@ -93,6 +94,11 @@ const LIBRARY_SCENES: &[(&str, fn(&mut Library))] = &[
         s.needs_permission = true;
         s.bundled = false;
     }),
+    ("update", |s| {
+        demo_library(s);
+        s.settings.update = Some(update::Release { version: "0.2.0".into(), url: format!("{}/tag/v0.2.0", update::RELEASES_URL) });
+        s.settings.homebrew = true;
+    }),
     ("app", |s| {
         demo_library(s);
         s.app = Some("Android Studio".into());
@@ -159,6 +165,7 @@ fn main() {
                     "find" => quick_cb.update(quick::open),
                     "library" => lib_cb.open(),
                     "capture" => lib_cb.update(library::on_capture),
+                    "update" => lib_cb.open(),
                     "quit" => lib_cb.quit(),
                     _ => {}
                 },
@@ -177,6 +184,7 @@ fn main() {
                     let mut lib = Library::new(db, me, quick, tray);
                     if !headless {
                         lib.start_setup();
+                        lib.start_update_checks();
                     }
                     lib
                 }
