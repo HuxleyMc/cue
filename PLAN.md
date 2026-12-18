@@ -60,6 +60,14 @@ Saving the same text twice doesn't make a duplicate; it says "Already saved".
 front app's name → store adds it with a title from the first line → the menu bar flashes "Saved" (or
 "Already saved" / "Nothing selected" / "Needs Accessibility"). Library refreshes if open.
 
+**First run.** With no `onboarded` setting and an empty library, Cue opens the Welcome window
+instead of the library (`crates/app/src/welcome.rs`): 1 Welcome (both shortcuts), 2 Permission
+(opens the Accessibility pane and polls; skipped as "nothing to allow" off macOS), 3 Save (a practice
+prompt to select and save with double-Shift inside the window, plus opt-in example prompts), 4 Find
+(open quick find and paste into a try-it field). Closing or finishing sets `onboarded` and opens the
+library. Settings > Setup > Show again reopens it; "Show me how" in the permission banner and the
+tray's "Finish setting up Cue…" open just the permission step.
+
 **Library window.** Left: All prompts, then every tag with a count. Top: search box and sort
 (Newest, Recently used, Most used, A–Z). List rows show title, first line, tags and use count. Right:
 editor for the selected prompt (title, body, tags as `#a #b`), with Copy, Pin and Delete. A Stats tab
@@ -93,6 +101,9 @@ app icons aren't exported.
   the Library shows a setup guide with a button that opens the Accessibility pane, and Cue polls
   until it's granted, so no restart. Without it, double-Shift still fires but can only report
   "Needs Accessibility".
+- Cue stores `ax_granted` once the permission works. If a later launch isn't trusted but that key is
+  set, an update made macOS forget the grant: the banner, Settings and the welcome guide switch to
+  "turn it back on" steps (remove and re-add Cue) and offer the `tccutil reset` command.
 - Ad-hoc builds lose the Accessibility grant on every rebuild (macOS ties it to the signature).
   `scripts/bundle-mac.sh` makes and reuses a self-signed "Cue Local Signing" certificate so the
   grant survives, and clears Cue's stale entry when the signer changes.
@@ -118,4 +129,6 @@ app icons aren't exported.
 5. ✅ Settings (shortcuts with `rune_kit::ShortcutRecorder`, double-Shift on/off, open at login),
    import/export JSON, `{{blanks}}` filled at paste time, edit history with restore (Mac parts need a
    first run on a Mac).
-6. Next ideas: Spotlight indexing via `rune::spotlight_index`, iCloud or folder sync.
+6. ✅ Welcome guide on first run, lost-permission detection, Settings > Setup, example prompts
+   (Mac parts need a first run on a Mac).
+7. Next ideas: Spotlight indexing via `rune::spotlight_index`, iCloud or folder sync.

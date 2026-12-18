@@ -12,6 +12,7 @@ Select text in any app and tap Shift twice, and Cue keeps it. Later, press ⌃�
 
 ## Features
 
+- **Welcome guide:** the first time you open Cue, a short guide shows both shortcuts, turns on Accessibility with you, has you save and find a practice prompt, and offers a few example prompts. Open it again from **Settings > Setup**.
 - **Save from anywhere:** select text and tap Shift twice, or press ⌃⌥S. Cue notes which app it came from.
 - **Quick find:** ⌃⌥Space opens a Spotlight-style panel. Type to filter, ↑↓ to move, Enter to paste into the app underneath, ⌘Enter to copy, Esc to close.
 - **Library:** every prompt with tags, search, sorting, pinning and editing. Filter by tag or by the app a prompt was saved from.
@@ -56,9 +57,9 @@ If you'd rather use Terminal, `xattr -dr com.apple.quarantine /Applications/Cue.
 
 ### Accessibility permission
 
-Cue needs **Accessibility** to read your selection and to paste. On first launch it asks for it and shows a short guide in the library with an **Open Accessibility settings** button. Turn Cue on there (if it isn't listed, press **+** and choose Cue in Applications). Cue notices within a second, with no restart.
+Cue needs **Accessibility** to read your selection and to paste. The welcome guide's second step has an **Open Accessibility settings** button. Turn Cue on there (if it isn't listed, press **+** and choose Cue in Applications). Cue notices within a second, with no restart. If you skip it, the menu bar menu shows **Finish setting up Cue…** and **Settings > Setup** has a **Turn on…** button.
 
-Release builds are signed ad-hoc, which macOS treats as a new app after each update. So after you update, open Cue, and if it shows the guide again, turn Cue off and on under Accessibility. If the switch looks on but saving doesn't work, run `tccutil reset Accessibility io.github.huxleymc.cue` and open Cue again.
+Release builds are signed ad-hoc, which macOS treats as a new app after each update. So after you update, open Cue: it notices the permission stopped working and shows how to turn it back on (remove Cue from the Accessibility list with **−**, then add it again with **+**). If the switch looks on but saving doesn't work, run `tccutil reset Accessibility io.github.huxleymc.cue` and open Cue again.
 
 Cue lives in the menu bar and has no Dock icon. Choose **Open library** from the menu bar icon to see your prompts.
 

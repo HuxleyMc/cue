@@ -13,6 +13,7 @@ use crate::library::{Library, on_capture};
 use crate::shared::lock;
 use crate::style::{Kind, Look, button, card, hairline, switch, ty};
 use crate::update::{self, Check, Release};
+use crate::welcome::Step;
 
 pub const DEFAULT_CAPTURE: &str = "ctrl+alt+s";
 pub const DEFAULT_FIND: &str = "ctrl+alt+space";
@@ -75,11 +76,16 @@ impl Settings {
     }
 }
 
-/// The menu bar menu, with the shortcuts as they're set now.
-pub fn tray_menu(s: &Settings) -> Vec<TrayItem> {
+/// The menu bar menu, with the shortcuts as they're set now. `needs_setup` adds a way back to
+/// the permission step while Accessibility is off.
+pub fn tray_menu(s: &Settings, needs_setup: bool) -> Vec<TrayItem> {
     let keys = |sc: Option<&Shortcut>| sc.map(|sc| format!("  {}", sc.keycaps().join(""))).unwrap_or_default();
     let save_keys = if s.double_shift { "  ⇧⇧".to_string() } else { keys(s.capture.shortcut()) };
     let mut items = Vec::new();
+    if needs_setup {
+        items.push(TrayItem::action("setup", "Finish setting up Cue…"));
+        items.push(TrayItem::Separator);
+    }
     if let Some(r) = &s.update {
         items.push(TrayItem::action("update", format!("Cue {} is available…", r.version)));
         items.push(TrayItem::Separator);
@@ -161,7 +167,7 @@ impl Library {
 
     pub fn refresh_tray(&self) {
         if let Some(t) = self.tray.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            t.set_menu(tray_menu(&self.settings));
+            t.set_menu(tray_menu(&self.settings, cfg!(target_os = "macos") && self.needs_permission));
         }
     }
 
@@ -465,6 +471,36 @@ pub fn settings_pane(s: &Library, l: &Look) -> El {
     };
     let startup = section(l, "settings-startup", "Startup", vec![setting_row(l, "Open at login", detail, control)]);
 
+    let (access_detail, access_control): (&str, El) = if !cfg!(target_os = "macos") {
+        ("Not needed on this computer.", crate::style::keycap(l, "✓"))
+    } else if !s.needs_permission {
+        ("On. Cue can read the text you select and paste prompts for you.", crate::style::keycap(l, "✓"))
+    } else if s.permission_lost {
+        (
+            "Off since the last update. macOS treats each new version as a new app, so turn Cue back on.",
+            button(l, "settings-access", "Turn on…", Kind::Primary).on_press(|s: &mut Library| s.show_welcome(Step::Access, true)),
+        )
+    } else {
+        (
+            "Off. Cue can't save from other apps or paste until it's on.",
+            button(l, "settings-access", "Turn on…", Kind::Primary).on_press(|s: &mut Library| s.show_welcome(Step::Access, true)),
+        )
+    };
+    let setup = section(
+        l,
+        "settings-setup",
+        "Setup",
+        vec![
+            setting_row(l, "Accessibility", access_detail, access_control),
+            setting_row(
+                l,
+                "Welcome guide",
+                "A short walk through the shortcuts, the permission and saving your first prompt.",
+                button(l, "settings-welcome", "Show again", Kind::Secondary).on_press(|s: &mut Library| s.show_welcome(Step::Hello, false)),
+            ),
+        ],
+    );
+
     let data = section(
         l,
         "settings-data",
@@ -517,6 +553,7 @@ pub fn settings_pane(s: &Library, l: &Look) -> El {
                 .pb(28.0)
                 .gap(22.0)
                 .child(text("Settings").font(ty::HEADING).color(l.text))
+                .child(setup)
                 .child(shortcuts)
                 .child(startup)
                 .child(data)

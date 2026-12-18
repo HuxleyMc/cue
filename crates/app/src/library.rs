@@ -8,6 +8,7 @@ use crate::quick::Quick;
 use crate::settings::{Settings, settings_pane};
 use crate::shared::{Db, Fill, Icons, TraySlot, flash_tray, local_offset_secs, lock};
 use crate::style::{Kind, Look, button, card, empty_state, field, hairline, overline, segment, segmented, tag_chip, ty, vline};
+use crate::welcome::{KEY_AX_GRANTED, RESET_COMMAND, Step, Welcome};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +24,9 @@ pub struct Library {
     pub db: Db,
     pub me: AppHandle<Library>,
     pub quick: AppHandle<Quick>,
+    pub welcome: AppHandle<Welcome>,
+    /// The welcome window has the keyboard, so the save shortcut reads its practice text.
+    pub welcome_focused: Arc<AtomicBool>,
     pub tray: TraySlot,
     pub tab: Tab,
     pub search: TextEdit,
@@ -44,6 +48,8 @@ pub struct Library {
     pub stats: Option<Stats>,
     pub notice: Option<String>,
     pub needs_permission: bool,
+    /// Accessibility was on before and isn't now, as happens after an update.
+    pub permission_lost: bool,
     /// Running as Cue.app (so macOS can list it under Accessibility), not a bare binary.
     pub bundled: bool,
     /// A thread is waiting for Accessibility to be turned on.
@@ -57,12 +63,23 @@ pub struct Library {
 }
 
 impl Library {
-    pub fn new(db: Db, me: AppHandle<Library>, quick: AppHandle<Quick>, tray: TraySlot) -> Self {
+    pub fn new(db: Db, me: AppHandle<Library>, quick: AppHandle<Quick>, welcome: AppHandle<Welcome>, welcome_focused: Arc<AtomicBool>, tray: TraySlot) -> Self {
         let settings = Settings::load(&lock(&db));
+        let trusted = crate::capture::is_trusted(false);
+        let granted_before = {
+            let mut store = lock(&db);
+            let before = store.setting(KEY_AX_GRANTED).ok().flatten().is_some();
+            if trusted && !before && cfg!(target_os = "macos") {
+                let _ = store.set_setting(KEY_AX_GRANTED, "1");
+            }
+            before
+        };
         let mut l = Library {
             db,
             me,
             quick,
+            welcome,
+            welcome_focused,
             tray,
             tab: Tab::Prompts,
             search: TextEdit::new(""),
@@ -81,7 +98,8 @@ impl Library {
             tags_edit: TextEdit::new(""),
             stats: None,
             notice: None,
-            needs_permission: !crate::capture::is_trusted(false),
+            needs_permission: !trusted,
+            permission_lost: cfg!(target_os = "macos") && !trusted && granted_before,
             bundled: crate::capture::running_from_bundle(),
             watching: Arc::new(AtomicBool::new(false)),
             settings,
@@ -135,6 +153,35 @@ impl Library {
         self.fill = None;
         self.history_open = false;
         self.versions = lock(&self.db).versions(id).unwrap_or_default();
+    }
+
+    /// Show every prompt and select the one saved last, after the welcome adds some.
+    pub fn select_newest(&mut self) {
+        self.tab = Tab::Prompts;
+        self.tag = None;
+        self.app = None;
+        self.search = TextEdit::new("");
+        self.reload();
+        if let Some(id) = self.prompts.iter().max_by_key(|p| (p.created_at, p.id)).map(|p| p.id) {
+            self.select(id);
+        }
+    }
+
+    /// Add every example prompt (the empty library's button).
+    fn add_examples(&mut self) {
+        let all: Vec<usize> = (0..crate::welcome::STARTERS.len()).collect();
+        let n = crate::welcome::add_starters(&mut lock(&self.db), &all);
+        self.notice = Some(match n {
+            1 => "Added 1 example prompt. Edit or delete it any time.".into(),
+            n => format!("Added {n} example prompts. Edit or delete them any time."),
+        });
+        self.select_newest();
+        self.quick.update(|q, _| q.reload());
+    }
+
+    /// Open the welcome window at `step`; `access_only` shows just the permission step.
+    pub fn show_welcome(&self, step: Step, access_only: bool) {
+        self.welcome.update(move |w, _| w.show(step, access_only));
     }
 
     fn selected_prompt(&self) -> Option<&Prompt> {
@@ -254,6 +301,7 @@ impl Library {
     pub fn after_capture(&mut self, result: Result<Captured, CaptureError>) {
         match result {
             Ok(c) => {
+                let from = c.source_app.clone();
                 let now = now_millis();
                 let outcome = {
                     let mut store = lock(&self.db);
@@ -268,35 +316,62 @@ impl Library {
                         self.notice = Some("Saved your selection.".into());
                         self.reload();
                         self.select(id);
+                        self.tell_welcome(id, from, false);
                     }
                     Ok(AddOutcome::Duplicate(id)) => {
                         flash_tray(&self.tray, "Already saved");
                         self.notice = Some("That text was already saved.".into());
                         self.select(id);
+                        self.tell_welcome(id, from, true);
                     }
                     Err(err) => {
                         flash_tray(&self.tray, "Not saved");
                         self.notice = Some(format!("Couldn't save: {err}."));
                     }
                 }
-                self.needs_permission = false;
+                if self.needs_permission {
+                    self.needs_permission = false;
+                    self.permission_lost = false;
+                    self.refresh_tray();
+                }
                 self.quick.update(|q, _| q.reload());
             }
-            Err(CaptureError::NothingSelected) => flash_tray(&self.tray, "Nothing selected"),
+            Err(CaptureError::NothingSelected) => {
+                flash_tray(&self.tray, "Nothing selected");
+                if self.welcome.is_visible() {
+                    self.welcome.update(|w, _| w.on_capture_failed(false));
+                }
+            }
             Err(CaptureError::NeedsPermission) => {
                 flash_tray(&self.tray, "Needs access");
                 self.needs_permission = true;
                 self.notice = None;
                 self.watch_permission();
-                self.me.open();
+                self.refresh_tray();
+                // While the welcome is open it explains this itself; don't cover it.
+                if self.welcome.is_visible() {
+                    self.welcome.update(|w, _| w.on_capture_failed(true));
+                } else {
+                    self.me.open();
+                }
             }
         }
     }
 
-    /// First launch: if Accessibility is off, show the setup banner, let macOS ask once, and
-    /// wait for the switch to be turned on.
-    pub fn start_setup(&mut self) {
-        if !cfg!(target_os = "macos") || !self.needs_permission {
+    /// Let the welcome window know a capture landed, for its Save step.
+    fn tell_welcome(&self, id: i64, from: Option<String>, again: bool) {
+        if !self.welcome.is_visible() {
+            return;
+        }
+        let title = self.prompts.iter().find(|p| p.id == id).map(|p| p.title.clone()).or_else(|| lock(&self.db).get(id).ok().map(|p| p.title)).unwrap_or_default();
+        self.welcome.update(move |w, _| w.on_captured(title, from, again));
+    }
+
+    /// At launch: if Accessibility is off, show the setup banner, let macOS ask once, and
+    /// wait for the switch to be turned on. On a first run the welcome window asks instead, at
+    /// its Permission step, so macOS's dialog doesn't land before the user knows what Cue is.
+    pub fn start_setup(&mut self, first_run: bool) {
+        if !cfg!(target_os = "macos") || !self.needs_permission || first_run {
             return;
         }
         // Shows macOS's own "Cue would like to control this computer" dialog the first time.
@@ -317,7 +392,13 @@ impl Library {
                 if crate::capture::is_trusted(false) {
                     me.update(|l, _| {
                         l.needs_permission = false;
+                        l.permission_lost = false;
                         l.notice = Some("Cue can read your selection now. Select text in any app and tap Shift twice.".into());
+                        if let Err(err) = lock(&l.db).set_setting(KEY_AX_GRANTED, "1") {
+                            eprintln!("cue: couldn't note the permission: {err}");
+                        }
+                        l.refresh_tray();
+                        l.welcome.update(|w, _| w.on_trusted());
                     });
                     break;
                 }
@@ -337,6 +418,12 @@ impl Library {
 
 /// Double-Shift (and the ⌃⌥S backup shortcut): read the selection off the main thread.
 pub fn on_capture(s: &mut Library, _tx: &mut Tx) {
+    // In the welcome window, save from its practice box: Cue can't read its own fields
+    // through Accessibility.
+    if s.welcome_focused.load(Ordering::SeqCst) {
+        s.welcome.update(|w, _| w.capture_here());
+        return;
+    }
     let me = s.me.clone();
     std::thread::spawn(move || {
         let result = crate::capture::capture_selection();
@@ -527,7 +614,23 @@ fn list_pane(s: &Library, l: &Look) -> El {
     let mut list = col().key("list").px(8.0).pb(8.0).gap(2.0);
     if s.prompts.is_empty() {
         list = list.child(if s.total == 0 {
-            empty_state(l, "list-empty", "✦", "No prompts yet", "Select text in any app and tap Shift twice to save it here.", Some(&["⇧", "⇧"]))
+            let how = if s.settings.double_shift { "Select text in any app and tap Shift twice to save it here." } else { "Select text in any app and press your save shortcut to save it here." };
+            empty_state(l, "list-empty", "✦", "No prompts yet", how, s.settings.double_shift.then_some(&["⇧", "⇧"][..])).child(
+                col()
+                    .gap(8.0)
+                    .pt(10.0)
+                    .center()
+                    .child(button(l, "add-examples", "Add example prompts", Kind::Secondary).on_press(|s: &mut Library| s.add_examples()))
+                    .child(
+                        text("Show me around")
+                            .key("show-welcome")
+                            .role("button")
+                            .label("Show me around")
+                            .font(ty::SMALL)
+                            .color(l.accent)
+                            .on_press(|s: &mut Library| s.show_welcome(Step::Hello, false)),
+                    ),
+            )
         } else {
             empty_state(l, "list-empty", "⌕", "Nothing matches", "Try another word, or clear the search.", None)
         });
@@ -835,7 +938,16 @@ fn ago(ms: i64) -> String {
 
 /// Setup steps for Accessibility, shown until Cue notices the switch is on.
 fn permission_banner(s: &Library, l: &Look) -> El {
-    let (headline, steps): (&str, &[&str]) = if s.bundled {
+    let (headline, steps): (&str, &[&str]) = if s.bundled && s.permission_lost {
+        (
+            "Turn Cue's permission back on",
+            &[
+                "macOS treats each update as a new app, so the old permission stopped working.",
+                "In Accessibility, select Cue and press −, then press + and choose Cue again.",
+                "Come back here. Cue notices as soon as it's on.",
+            ],
+        )
+    } else if s.bundled {
         (
             "Let Cue read your selection",
             &[
@@ -869,9 +981,34 @@ fn permission_banner(s: &Library, l: &Look) -> El {
         crate::capture::open_accessibility_settings();
         s.watch_permission();
     }));
-    if watching {
-        side = side.child(text("Waiting for access…").font(ty::SMALL).color(l.text_muted));
+    let mut more = row().gap(10.0).center_y();
+    if s.permission_lost {
+        more = more.child(
+            text("Copy reset command")
+                .key("permission-reset")
+                .role("button")
+                .label("Copy reset command")
+                .font(ty::SMALL)
+                .color(l.accent)
+                .on_press(|s: &mut Library, tx: &mut Tx| {
+                    tx.copy(RESET_COMMAND.to_string());
+                    s.notice = Some("Copied. If turning Cue off and on doesn't work, paste it in Terminal and open Cue again.".into());
+                }),
+        );
     }
+    more = more.child(
+        text("Show me how")
+            .key("permission-guide")
+            .role("button")
+            .label("Show me how")
+            .font(ty::SMALL)
+            .color(l.accent)
+            .on_press(|s: &mut Library| s.show_welcome(Step::Access, true)),
+    );
+    if watching {
+        more = more.child(text("Waiting for access…").font(ty::SMALL).color(l.text_muted));
+    }
+    side = side.child(more);
     row()
         .key("permission-banner")
         .mx(12.0)

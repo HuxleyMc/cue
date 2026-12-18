@@ -95,7 +95,13 @@ impl Quick {
                 crate::capture::paste_text(&body);
             });
         }
-        self.library.update(|l, _| l.reload());
+        let title = self.all.iter().find(|p| p.id == id).map(|p| p.title.clone()).unwrap_or_default();
+        self.library.update(move |l, _| {
+            l.reload();
+            if l.welcome.is_visible() {
+                l.welcome.update(move |w, _| w.on_used(title));
+            }
+        });
     }
 }
 
