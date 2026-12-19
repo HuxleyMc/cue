@@ -17,24 +17,22 @@ env:
 
 jobs:
   build:
-    strategy:
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: macos-15
+    env:
+      TARGET: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v4
 
       - name: Install the Rust target
-        run: rustup target add ${{ matrix.target }}
+        run: rustup target add "$TARGET"
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-${{ matrix.target }}
+          shared-key: release-aarch64-apple-darwin
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test
-        if: matrix.target == 'aarch64-apple-darwin'
-        run: cargo test --release --locked --workspace --target ${{ matrix.target }}
+        run: cargo test --release --locked --workspace --target "$TARGET"
 
       - name: Build
-        run: cargo build --release --locked --workspace --target ${{ matrix.target }}
+        run: cargo build --release --locked --workspace --target "$TARGET"

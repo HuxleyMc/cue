@@ -3,7 +3,6 @@
 #
 #   scripts/bundle-mac.sh            build and sign the app
 #   scripts/bundle-mac.sh --install  also copy it to /Applications and open it
-#   scripts/bundle-mac.sh --universal  one app for Apple Silicon and Intel Macs
 #   CUE_BINARY=path/to/cue scripts/bundle-mac.sh  wrap a binary built elsewhere (releases use this)
 #
 # Signing: macOS ties Cue's Accessibility permission to how the app is signed.
@@ -21,12 +20,10 @@ APP_NAME="Cue"
 EXE="cue"
 
 install=false
-universal=false
 for arg in "$@"; do
   case "$arg" in
     --install) install=true ;;
-    --universal) universal=true ;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -54,15 +51,6 @@ app="$target_dir/release/bundle/$APP_NAME.app"
 if [[ -n "${CUE_BINARY:-}" ]]; then
   echo "Bundling $APP_NAME $version ($build) from $CUE_BINARY…"
   binary="$CUE_BINARY"
-elif $universal; then
-  echo "Building $APP_NAME $version ($build) for Apple Silicon and Intel…"
-  cargo build --release --locked -p cue --target aarch64-apple-darwin
-  cargo build --release --locked -p cue --target x86_64-apple-darwin
-  binary="$target_dir/release/$EXE-universal"
-  mkdir -p "$target_dir/release"
-  lipo -create -output "$binary" \
-    "$target_dir/aarch64-apple-darwin/release/$EXE" \
-    "$target_dir/x86_64-apple-darwin/release/$EXE"
 else
   echo "Building $APP_NAME $version ($build)…"
   cargo build --release -p cue

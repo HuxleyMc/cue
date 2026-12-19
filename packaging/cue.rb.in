@@ -8,6 +8,7 @@ cask "cue" do
   desc "Menu bar app to save, find and reuse prompts"
   homepage "https://github.com/HuxleyMc/cue"
 
+  depends_on arch: :arm64
   depends_on macos: ">= :big_sur"
 
   app "Cue.app"

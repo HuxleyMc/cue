@@ -27,7 +27,7 @@ Your prompts live in SQLite at `~/Library/Application Support/Cue/prompts.db`. N
 
 ## Install
 
-Cue needs macOS 11 or later and runs on both Apple Silicon and Intel Macs.
+Cue needs a Mac with Apple Silicon (M1 or later) and macOS 11 or later. Intel Macs aren't supported.
 
 ### Homebrew
 
@@ -73,7 +73,7 @@ cd cue
 make install          # or: scripts/bundle-mac.sh --install
 ```
 
-This builds a release copy, wraps it as `Cue.app` (bundle id `io.github.huxleymc.cue`), signs it, copies it to `/Applications` and opens it. `make app` builds `target/release/bundle/Cue.app` without installing it, and `scripts/bundle-mac.sh --universal` builds one app for both Apple Silicon and Intel.
+This builds a release copy, wraps it as `Cue.app` (bundle id `io.github.huxleymc.cue`), signs it, copies it to `/Applications` and opens it. `make app` builds `target/release/bundle/Cue.app` without installing it.
 
 ### Keeping the permission between your own builds
 
@@ -139,7 +139,7 @@ scripts/release.sh 0.2.0            # sets the version, runs the tests, commits 
 git push origin main v0.2.0         # the tag starts the release workflow
 ```
 
-The workflow builds the Apple Silicon and Intel versions side by side, joins them into one `Cue.app`, zips it with its checksum, publishes a GitHub release, and writes the new version into the `cue` cask in [HuxleyMc/homebrew-tap](https://github.com/HuxleyMc/homebrew-tap). The cask step needs a `HOMEBREW_TAP_TOKEN` secret: a fine-grained token with Contents read and write on the tap only. Pushes to main run `.github/workflows/ci.yml`, which tests Cue and saves the compiled dependencies, so a release only has to compile Cue itself.
+The workflow builds `Cue.app` for Apple Silicon, zips it with its checksum, publishes a GitHub release, and writes the new version into the `cue` cask in [HuxleyMc/homebrew-tap](https://github.com/HuxleyMc/homebrew-tap). The cask step needs a `HOMEBREW_TAP_TOKEN` secret: a fine-grained token with Contents read and write on the tap only. Pushes to main run `.github/workflows/ci.yml`, which tests Cue and saves the compiled dependencies, so a release only has to compile Cue itself.
 
 ## License
 
