@@ -1,0 +1,40 @@
+name: CI
+
+# Tests every push and pull request, and keeps a warm cargo cache on main for release.yml:
+# a tag can restore caches saved on the default branch, but not ones saved on other tags.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Keep in step with release.yml: rust-cache's key includes CARGO_* variables.
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Test
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: cargo test --release --locked --workspace --target ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --workspace --target ${{ matrix.target }}

@@ -139,7 +139,7 @@ scripts/release.sh 0.2.0            # sets the version, runs the tests, commits 
 git push origin main v0.2.0         # the tag starts the release workflow
 ```
 
-The workflow builds a universal `Cue.app` on macOS, zips it with its checksum, publishes a GitHub release, and writes the new version into the `cue` cask in [HuxleyMc/homebrew-tap](https://github.com/HuxleyMc/homebrew-tap). The cask step needs a `HOMEBREW_TAP_TOKEN` secret: a fine-grained token with Contents read and write on the tap only. While the repository is private the workflow skips the cask, because Homebrew can't download a private repository's release files.
+The workflow builds the Apple Silicon and Intel versions side by side, joins them into one `Cue.app`, zips it with its checksum, publishes a GitHub release, and writes the new version into the `cue` cask in [HuxleyMc/homebrew-tap](https://github.com/HuxleyMc/homebrew-tap). The cask step needs a `HOMEBREW_TAP_TOKEN` secret: a fine-grained token with Contents read and write on the tap only. Pushes to main run `.github/workflows/ci.yml`, which tests Cue and saves the compiled dependencies, so a release only has to compile Cue itself.
 
 ## License
 

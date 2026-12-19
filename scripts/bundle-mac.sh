@@ -3,7 +3,8 @@
 #
 #   scripts/bundle-mac.sh            build and sign the app
 #   scripts/bundle-mac.sh --install  also copy it to /Applications and open it
-#   scripts/bundle-mac.sh --universal  one app for Apple Silicon and Intel Macs (releases use this)
+#   scripts/bundle-mac.sh --universal  one app for Apple Silicon and Intel Macs
+#   CUE_BINARY=path/to/cue scripts/bundle-mac.sh  wrap a binary built elsewhere (releases use this)
 #
 # Signing: macOS ties Cue's Accessibility permission to how the app is signed.
 # An ad-hoc signature changes on every build, so the permission would be lost
@@ -25,7 +26,7 @@ for arg in "$@"; do
   case "$arg" in
     --install) install=true ;;
     --universal) universal=true ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -42,11 +43,18 @@ version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
 version="${version:-0.1.0}"
 build="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
 
-target_dir="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
-target_dir="${target_dir:-$root/target}"
+if [[ -n "${CUE_BINARY:-}" ]]; then
+  target_dir="$root/target"
+else
+  target_dir="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+  target_dir="${target_dir:-$root/target}"
+fi
 app="$target_dir/release/bundle/$APP_NAME.app"
 
-if $universal; then
+if [[ -n "${CUE_BINARY:-}" ]]; then
+  echo "Bundling $APP_NAME $version ($build) from $CUE_BINARY…"
+  binary="$CUE_BINARY"
+elif $universal; then
   echo "Building $APP_NAME $version ($build) for Apple Silicon and Intel…"
   cargo build --release --locked -p cue --target aarch64-apple-darwin
   cargo build --release --locked -p cue --target x86_64-apple-darwin

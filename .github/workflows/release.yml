@@ -11,20 +11,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # One job per chip, side by side. Each restores the cargo cache that CI saves on main, so only
+  # Cue itself is compiled when the dependencies haven't changed.
   build:
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-        with:
-          # The bundle's build number is the commit count, so fetch the whole history.
-          fetch-depth: 0
 
-      - name: Install the Rust targets
-        # rust-toolchain.toml picks the toolchain; add both Mac targets to it.
-        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Install the Rust target
+        # rust-toolchain.toml picks the toolchain.
+        run: rustup target add ${{ matrix.target }}
 
       - name: Check the tag matches Cargo.toml
-        id: version
         run: |
           version="${GITHUB_REF_NAME#v}"
           manifest=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "cue") | .version')
@@ -32,37 +33,66 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $manifest"
             exit 1
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      # Must match ci.yml, so a tag can use the cache saved on main.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+          save-if: false
 
       - name: Test
-        run: cargo test --workspace --locked
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: cargo test --release --locked --workspace --target ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --workspace --target ${{ matrix.target }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cue-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/cue
+          if-no-files-found: error
+
+  bundle:
+    needs: build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The bundle's build number is the commit count, so fetch the whole history.
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cue-*
+          path: bin
 
       - name: Build Cue.app
         env:
-          # Ad-hoc signature: no certificate needed. See "Installing a release" in the README.
+          # Ad-hoc signature: no certificate needed. See "The first time you open Cue" in the README.
           CUE_SIGN_IDENTITY: "-"
-        run: scripts/bundle-mac.sh --universal
+          CUE_BINARY: bin/cue-universal
+        run: |
+          lipo -create -output bin/cue-universal bin/cue-aarch64-apple-darwin/cue bin/cue-x86_64-apple-darwin/cue
+          chmod +x bin/cue-universal
+          scripts/bundle-mac.sh
 
       - name: Check the app
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
+          version="${GITHUB_REF_NAME#v}"
           app=target/release/bundle/Cue.app
           archs=$(lipo -archs "$app/Contents/MacOS/cue")
           echo "Architectures: $archs"
           case " $archs " in *" arm64 "*) ;; *) echo "::error::No arm64 slice"; exit 1 ;; esac
           case " $archs " in *" x86_64 "*) ;; *) echo "::error::No x86_64 slice"; exit 1 ;; esac
           codesign --verify --strict "$app"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$VERSION"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
 
       - name: Package
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
+          version="${GITHUB_REF_NAME#v}"
           mkdir dist
-          zip="dist/Cue-$VERSION-macos.zip"
+          zip="dist/Cue-$version-macos.zip"
           # ditto keeps the signature and extended attributes intact, unlike zip.
           ditto -c -k --sequesterRsrc --keepParent target/release/bundle/Cue.app "$zip"
           (cd dist && shasum -a 256 "$(basename "$zip")" > "$(basename "$zip").sha256")
@@ -74,7 +104,7 @@ jobs:
           path: dist/*
 
   publish:
-    needs: build
+    needs: bundle
     runs-on: ubuntu-24.04
     permissions:
       contents: write
