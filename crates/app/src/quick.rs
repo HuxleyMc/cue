@@ -49,6 +49,13 @@ impl Quick {
         self.picked = self.picked.min(self.results.len().saturating_sub(1));
     }
 
+    /// Scroll the results so the picked row shows.
+    fn reveal_picked(&self, tx: &mut Tx) {
+        if let Some(p) = self.picked_prompt() {
+            tx.scroll_into_view_in("results", format!("result-{}", p.id));
+        }
+    }
+
     fn picked_prompt(&self) -> Option<&Prompt> {
         self.results.get(self.picked).map(|&i| &self.all[i])
     }
@@ -121,6 +128,10 @@ fn fill_key(s: &mut Quick, i: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape => s.cancel_fill(),
         _ => return false,
     }
+    // Keep the blank being typed in view when there are more than fit.
+    if let Some(f) = s.fill.as_ref().and_then(|f| f.focused()) {
+        tx.scroll_into_view_in("fill-body", format!("blank-{f}"));
+    }
     true
 }
 
@@ -147,19 +158,28 @@ pub fn view(s: &Quick, cx: &mut Cx<Quick>) -> El {
         .color(l.text)
         .placeholder("Find a prompt", l.text_faint)
         .on_edit(|s: &mut Quick| &mut s.query)
-        .on_input_change(|s: &mut Quick, _| {
+        .on_input_change(|s: &mut Quick, tx: &mut Tx| {
             s.picked = 0;
             s.refilter();
+            s.reveal_picked(tx);
         })
         .on_input_key(|s: &mut Quick, ev: &KeyEvent, tx: &mut Tx| {
             let n = s.results.len();
             match ev.key {
                 Key::Down if n > 0 => s.picked = (s.picked + 1) % n,
                 Key::Up if n > 0 => s.picked = (s.picked + n - 1) % n,
-                Key::Enter => s.use_picked(ev.mods.cmd, tx),
-                Key::Escape => tx.close_window(),
+                Key::Enter => {
+                    s.use_picked(ev.mods.cmd, tx);
+                    return true;
+                }
+                Key::Escape => {
+                    tx.close_window();
+                    return true;
+                }
                 _ => return false,
             }
+            // Keep the picked row in view when the list is taller than the panel.
+            s.reveal_picked(tx);
             true
         });
 
@@ -175,10 +195,13 @@ pub fn view(s: &Quick, cx: &mut Cx<Quick>) -> El {
 
     // Translucent over a native blur on macOS, like Spotlight. Elsewhere the tint alone shows.
     let tint = if l.dark { l.card.alpha(0.82) } else { l.card.alpha(0.86) };
+    // The header and footer keep their height; only the results in between scroll.
     let panel = col()
         .key("panel")
         .w_full()
         .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .radius(16.0)
         .clip_rounded(16.0)
         .fill(tint)
@@ -248,7 +271,7 @@ pub fn view(s: &Quick, cx: &mut Cx<Quick>) -> El {
             }
             list = list.child(item);
         }
-        panel = panel.child(list.scroll(ScrollSpec::default()).shrink().min_h(0.0));
+        panel = panel.child(list.scroll(ScrollSpec::default()).grow(1.0).shrink().min_h(0.0));
     }
 
     let mut footer = row().h(36.0).px(16.0).gap(16.0).center_y().child(text("Cue").font(ty::SMALL).color(l.text_faint)).child(spacer());
@@ -258,7 +281,7 @@ pub fn view(s: &Quick, cx: &mut Cx<Quick>) -> El {
     } else {
         footer = footer.child(hint(&l, &["↩"], "Copy"));
     }
-    panel = panel.child(spacer()).child(hairline(&l)).child(footer.fill(if l.dark { Color::BLACK.alpha(0.12) } else { Color::BLACK.alpha(0.025) }));
+    panel = panel.child(hairline(&l)).child(footer.fill(if l.dark { Color::BLACK.alpha(0.12) } else { Color::BLACK.alpha(0.025) }));
 
     col().w_full().h_full().child(panel)
 }
@@ -326,9 +349,19 @@ fn fill_view(s: &Quick, fill: &Fill, l: &Look, panel: El) -> El {
     let panel = panel
         .child(header)
         .child(hairline(l))
-        .child(fields)
-        .child(col().mx(20.0).padding(12.0).radius(8.0).fill(l.muted).child(preview))
-        .child(spacer())
+        // Many blanks scroll here, between the fixed header and footer.
+        .child(
+            col()
+                .key("fill-body")
+                .w_full()
+                .pb(14.0)
+                .child(fields)
+                .child(col().mx(20.0).padding(12.0).radius(8.0).fill(l.muted).child(preview))
+                .scroll(ScrollSpec::default())
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0),
+        )
         .child(hairline(l))
         .child(footer.fill(if l.dark { Color::BLACK.alpha(0.12) } else { Color::BLACK.alpha(0.025) }));
     col().w_full().h_full().child(panel)

@@ -218,6 +218,14 @@ const QUICK_SCENES: &[(&str, fn(&mut Quick))] = &[
         }
         s.query.focused = false;
     }),
+    // More blanks than fit, to check that they scroll between the header and footer.
+    ("fill-long", |s| {
+        demo_quick(s);
+        let mut p = s.all[0].clone();
+        p.body = "Write a {{kind}} for {{audience}} in {{language}} about {{topic}}, around {{length}}, in a {{tone}} tone, ending with {{ending}}.".into();
+        s.fill = shared::Fill::start(&p);
+        s.query.focused = false;
+    }),
 ];
 
 fn is_headless() -> bool {

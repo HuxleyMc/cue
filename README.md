@@ -96,7 +96,7 @@ cargo run -p cue -- --window library --scene demo --snap /tmp/library.png
 cargo run -p cue -- --window quick --scene typed --snap /tmp/quick.png
 ```
 
-Debug builds can render any window and scene to a PNG without opening it, on macOS or Linux. Scenes: `library` has demo, settings, history, fill, stats, tag, app, empty, permission, terminal and update; `quick` has demo, typed and fill.
+Debug builds can render any window and scene to a PNG without opening it, on macOS or Linux. Scenes: `library` has demo, settings, history, fill, stats, tag, app, empty, permission, terminal and update; `quick` has demo, typed, fill and fill-long.
 
 Layout:
 
